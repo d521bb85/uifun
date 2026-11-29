@@ -32,8 +32,6 @@ export function FeedHeader({ alias, onHomeClick }: FeedHeaderProps) {
       </span>
       <a
         href="https://ivanen.co"
-        target="_blank"
-        rel="noreferrer"
         className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
       >
         ivanen.co
