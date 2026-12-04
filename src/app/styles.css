@@ -36,6 +36,7 @@
   --color-muted: var(--muted);
   --color-border: var(--line);
   --color-accent: var(--thumb);
+  --color-link-hover: var(--link-hover);
 }
 
 :root {
@@ -50,6 +51,7 @@
   --line: #00000014;
   --ghost: #d4d4d4;
   --thumb: #006bff;
+  --link-hover: #c95816;
 
   --muted: #737373;
   --ui-background: var(--page);
@@ -79,6 +81,7 @@
     --line: #ffffff12;
     --ghost: #262626;
     --thumb: #006efe;
+    --link-hover: #ff9a56;
 
     --muted: #a3a3a3;
   }
@@ -96,6 +99,7 @@
   --line: #ffffff12;
   --ghost: #262626;
   --thumb: #006efe;
+  --link-hover: #ff9a56;
 
   --muted: #a3a3a3;
 }

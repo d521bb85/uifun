@@ -77,7 +77,7 @@ export function FeedNav({ items, activeIndex, onSelect }: FeedNavProps) {
                 "block size-[7px] rounded-full border transition-colors duration-150",
                 isActive
                   ? "border-foreground bg-foreground"
-                  : "border-muted/70 bg-transparent group-hover:border-foreground group-data-open:border-foreground",
+                  : "border-muted/70 bg-transparent group-hover:border-link-hover group-data-open:border-link-hover",
               )}
             />
           </HoverCardTrigger>
@@ -97,7 +97,7 @@ export function FeedNav({ items, activeIndex, onSelect }: FeedNavProps) {
                 onClick={(event) => {
                   if (state.payload) handleLinkClick(state.payload, event);
                 }}
-                className="whitespace-nowrap text-muted no-underline transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fg"
+                className="whitespace-nowrap text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fg"
               >
                 {state.payload.label}
               </a>

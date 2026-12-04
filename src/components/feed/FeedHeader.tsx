@@ -24,7 +24,7 @@ export function FeedHeader({ alias, onHomeClick }: FeedHeaderProps) {
             event.preventDefault();
             onHomeClick();
           }}
-          className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
+          className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
         >
           ui
         </a>
@@ -32,7 +32,7 @@ export function FeedHeader({ alias, onHomeClick }: FeedHeaderProps) {
       </span>
       <a
         href="https://ivanen.co"
-        className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
+        className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
       >
         ivanen.co
       </a>

@@ -49,8 +49,8 @@ export function FeedList({ items, initialIndex, onActiveChange, scrollToRef }: F
   const [mountedIndices, setMountedIndices] = useState<ReadonlySet<number>>(() =>
     initialIndex > 0 ? new Set([initialIndex]) : new Set(),
   );
-  const [visibleIndices, setVisibleIndices] = useState<ReadonlySet<number>>(() =>
-    initialIndex > 0 ? new Set([initialIndex]) : new Set(),
+  const [visibleIndices, setVisibleIndices] = useState<ReadonlySet<number>>(
+    () => new Set([initialIndex]),
   );
 
   const clearProgrammaticLock = useCallback(() => {
@@ -206,7 +206,7 @@ export function FeedList({ items, initialIndex, onActiveChange, scrollToRef }: F
           let next: Set<number> | null = null;
           for (const entry of entries) {
             const idx = Number((entry.target as HTMLElement).dataset.index);
-            if (!Number.isFinite(idx) || idx <= 0) continue;
+            if (!Number.isFinite(idx) || idx < 0) continue;
 
             const has = prev.has(idx);
             if (entry.isIntersecting && !has) {
@@ -272,9 +272,7 @@ export function FeedList({ items, initialIndex, onActiveChange, scrollToRef }: F
       const node = sectionRefs.current.get(i);
       if (!node) continue;
       activeObserver.observe(node);
-      if (i > 0) {
-        visibilityObserver.observe(node);
-      }
+      visibilityObserver.observe(node);
     }
 
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -329,6 +327,7 @@ export function FeedList({ items, initialIndex, onActiveChange, scrollToRef }: F
     >
       <FeedIndex
         items={items}
+        active={visibleIndices.has(0)}
         onSelect={(index) => scrollToIndex(index, { push: true })}
         sectionRef={(node) => {
           if (node) {
