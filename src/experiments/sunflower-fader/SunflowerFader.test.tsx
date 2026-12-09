@@ -10,7 +10,7 @@ import {
 import { clamp, computePhasedProgress, getPalette, lerp, rgbToCss } from "./colorAndCurves";
 import experimentMeta from "./index";
 import { renderSunflowerFrame } from "./renderFrame";
-import { SunflowerFader } from "./SunflowerFader";
+import { computeVerticalSliderValue, SunflowerFader } from "./SunflowerFader";
 import SunflowerFaderDemo from "./SunflowerFaderDemo";
 import { releaseLeafSpriteCache } from "./sunflowerPainter";
 import {
@@ -139,6 +139,44 @@ describe("SunflowerFader SSR & ui-sdk wiring", () => {
     expect(controlledHtml).toContain(">0%</output>");
     expect(uncontrolledHtml).not.toContain("NaN");
     expect(uncontrolledHtml).toContain(">0%</output>");
+  });
+
+  it("computes vertical slider values that reach 0 and 100 even with off-center thumb grabs", () => {
+    const trackTop = 200;
+    const trackHeight = 318;
+    const trackBottom = trackTop + trackHeight;
+
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackTop, 0)).toBe(100);
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackBottom, 0)).toBe(0);
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackTop - 80, 0)).toBe(100);
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackBottom + 80, 0)).toBe(0);
+
+    const upperGrabOffset = -35;
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackTop, upperGrabOffset)).toBe(89);
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackTop - 16, upperGrabOffset)).toBe(
+      94,
+    );
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackTop - 35, upperGrabOffset)).toBe(
+      100,
+    );
+    expect(computeVerticalSliderValue(trackTop, trackHeight, -100, upperGrabOffset)).toBe(100);
+
+    const lowerGrabOffset = 35;
+    expect(computeVerticalSliderValue(trackTop, trackHeight, trackBottom, lowerGrabOffset)).toBe(
+      11,
+    );
+    expect(
+      computeVerticalSliderValue(trackTop, trackHeight, trackBottom + 16, lowerGrabOffset),
+    ).toBe(6);
+    expect(
+      computeVerticalSliderValue(trackTop, trackHeight, trackBottom + 35, lowerGrabOffset),
+    ).toBe(0);
+    expect(
+      computeVerticalSliderValue(trackTop, trackHeight, trackBottom + 300, lowerGrabOffset),
+    ).toBe(0);
+
+    expect(computeVerticalSliderValue(trackTop, 0, trackTop, 0)).toBe(0);
+    expect(computeVerticalSliderValue(trackTop, Number.NaN, trackTop, 0)).toBe(0);
   });
 });
 

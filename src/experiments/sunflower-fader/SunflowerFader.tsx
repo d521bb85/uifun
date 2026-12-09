@@ -58,6 +58,18 @@ export interface SunflowerFaderProps {
 
 const formatPercent = (v: number) => `${Math.round(v)}%`;
 
+export function computeVerticalSliderValue(
+  trackTop: number,
+  trackHeight: number,
+  clientY: number,
+  grabOffsetY = 0,
+): number {
+  if (!Number.isFinite(trackHeight) || trackHeight <= 0) return 0;
+  const effectiveY = clientY - grabOffsetY;
+  const trackBottom = trackTop + trackHeight;
+  return Math.round(clamp((trackBottom - effectiveY) / trackHeight, 0, 1) * 100);
+}
+
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 const DRAG_ACTIVATION_PX = 6;
 const WHEEL_COMMIT_DELAY_MS = 160;
@@ -122,9 +134,11 @@ export function SunflowerFader({
 
   const frameRef = useRef<HTMLDivElement | null>(null);
   const controlRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const canvasRectRef = useRef<DOMRect | null>(null);
+  const trackRectRef = useRef<DOMRect | null>(null);
 
   const simRef = useRef<SunflowerSimState | null>(null);
   if (!simRef.current) {
@@ -153,6 +167,12 @@ export function SunflowerFader({
   const pressOriginClientRef = useRef<Point2D | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const hasDraggedRef = useRef(false);
+  const thumbGrabOffsetYRef = useRef<number | null>(null);
+  const thumbDragStartValueRef = useRef<number | null>(null);
+  const lastThumbDragValueRef = useRef<number | null>(null);
+  const thumbDragChangedRef = useRef(false);
+  const thumbCommitSessionRef = useRef<{ committed: boolean } | null>(null);
+  const correctingDragRef = useRef(false);
   const hoverHeadRef = useRef(false);
   const reducedMotionRef = useRef(false);
   const wheelAccumRef = useRef(0);
@@ -233,6 +253,34 @@ export function SunflowerFader({
           hasDraggedRef.current = true;
         }
       }
+      // Apply grab offset before clamping to track bounds so off-center thumb drags can always reach 0% and 100%.
+      if (thumbGrabOffsetYRef.current !== null) {
+        let trackRect = trackRectRef.current;
+        if (!trackRect) {
+          const trackEl = trackRef.current;
+          if (trackEl) {
+            trackRect = trackEl.getBoundingClientRect();
+            trackRectRef.current = trackRect;
+          }
+        }
+        if (trackRect && trackRect.height > 0) {
+          const expected = computeVerticalSliderValue(
+            trackRect.top,
+            trackRect.height,
+            event.clientY,
+            thumbGrabOffsetYRef.current,
+          );
+          if (expected !== lastThumbDragValueRef.current) {
+            correctingDragRef.current = true;
+            const accepted = controller.setValue(expected, { reason: "drag", event });
+            correctingDragRef.current = false;
+            if (accepted) {
+              lastThumbDragValueRef.current = expected;
+              thumbDragChangedRef.current = true;
+            }
+          }
+        }
+      }
       let rect = canvasRectRef.current;
       if (!rect) {
         const canvas = canvasRef.current;
@@ -248,18 +296,61 @@ export function SunflowerFader({
     };
     const clearCachedRect = () => {
       canvasRectRef.current = null;
+      trackRectRef.current = null;
     };
-    const resetDragRefs = () => {
+    const resetDragRefs = (preserveCommitSession = false) => {
       canvasRectRef.current = null;
+      trackRectRef.current = null;
       pressOriginClientRef.current = null;
       activePointerIdRef.current = null;
       hasDraggedRef.current = false;
+      thumbGrabOffsetYRef.current = null;
+      thumbDragStartValueRef.current = null;
+      lastThumbDragValueRef.current = null;
+      thumbDragChangedRef.current = false;
+      if (!preserveCommitSession) {
+        thumbCommitSessionRef.current = null;
+      }
     };
     const onWindowPointerEnd = (event: globalThis.PointerEvent) => {
       if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) {
         return;
       }
-      resetDragRefs();
+      const commitSession = thumbCommitSessionRef.current;
+      const pendingCommit =
+        event.type === "pointerup" &&
+        commitSession &&
+        !commitSession.committed &&
+        thumbDragChangedRef.current &&
+        thumbDragStartValueRef.current !== null &&
+        lastThumbDragValueRef.current !== null &&
+        lastThumbDragValueRef.current !== thumbDragStartValueRef.current
+          ? {
+              session: commitSession,
+              value: lastThumbDragValueRef.current,
+              source:
+                event.pointerType === "touch"
+                  ? ("touch" as const)
+                  : event.pointerType === "pen"
+                    ? ("pen" as const)
+                    : ("mouse" as const),
+            }
+          : null;
+      resetDragRefs(pendingCommit !== null);
+      if (pendingCommit) {
+        queueMicrotask(() => {
+          if (thumbCommitSessionRef.current === pendingCommit.session) {
+            thumbCommitSessionRef.current = null;
+          }
+          if (!pendingCommit.session.committed) {
+            onValueCommitRef.current?.(pendingCommit.value, {
+              reason: "drag",
+              source: pendingCommit.source,
+              thumb: 0,
+            });
+          }
+        });
+      }
       if (event.pointerType === "touch") {
         pointerCanvasRef.current = null;
         if (hoverHeadRef.current) {
@@ -295,8 +386,8 @@ export function SunflowerFader({
     window.addEventListener("keydown", onWindowKeyDown, true);
     window.addEventListener("pointerdown", onWindowPointerDown, true);
     window.addEventListener("pointermove", onWindowPointerMove, true);
-    window.addEventListener("pointerup", onWindowPointerEnd, true);
-    window.addEventListener("pointercancel", onWindowPointerEnd, true);
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("resize", clearCachedRect, { passive: true });
     window.addEventListener("scroll", clearCachedRect, { passive: true, capture: true });
@@ -304,13 +395,13 @@ export function SunflowerFader({
       window.removeEventListener("keydown", onWindowKeyDown, true);
       window.removeEventListener("pointerdown", onWindowPointerDown, true);
       window.removeEventListener("pointermove", onWindowPointerMove, true);
-      window.removeEventListener("pointerup", onWindowPointerEnd, true);
-      window.removeEventListener("pointercancel", onWindowPointerEnd, true);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("resize", clearCachedRect);
       window.removeEventListener("scroll", clearCachedRect, true);
     };
-  }, []);
+  }, [controller]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -458,6 +549,14 @@ export function SunflowerFader({
 
   const handleValueChange = useCallback(
     (next: number, details: SliderValueChangeDetails) => {
+      if (
+        !correctingDragRef.current &&
+        details.reason === "drag" &&
+        thumbGrabOffsetYRef.current !== null
+      ) {
+        details.cancel();
+        return;
+      }
       onValueChange?.(next, details);
       if (details.canceled || isControlledRef.current) {
         return;
@@ -468,6 +567,16 @@ export function SunflowerFader({
       }
     },
     [onValueChange, paintSettledValue],
+  );
+
+  const handleValueCommit = useCallback(
+    (committedValue: number, details: SliderValueCommitDetails) => {
+      if (thumbCommitSessionRef.current) {
+        thumbCommitSessionRef.current.committed = true;
+      }
+      onValueCommit?.(committedValue, details);
+    },
+    [onValueCommit],
   );
 
   const handlePointerMove = useCallback(
@@ -543,7 +652,7 @@ export function SunflowerFader({
       value={controlledValue}
       defaultValue={isControlled ? undefined : initialValue}
       onValueChange={handleValueChange}
-      onValueCommit={onValueCommit}
+      onValueCommit={handleValueCommit}
       controller={controller}
       format={formatPercent}
       name={name}
@@ -625,6 +734,35 @@ export function SunflowerFader({
             activePointerIdRef.current = event.pointerId;
             pressOriginClientRef.current = { x: event.clientX, y: event.clientY };
             hasDraggedRef.current = false;
+
+            const trackRect = trackRef.current?.getBoundingClientRect() ?? null;
+            trackRectRef.current = trackRect;
+            const hitThumb =
+              event.target instanceof Element &&
+              event.target.closest('[data-slot="slider-thumb"]') !== null;
+            if (
+              hitThumb &&
+              trackRect &&
+              trackRect.height > 0 &&
+              !disabled &&
+              !readOnly &&
+              !controlRef.current?.hasAttribute("data-disabled")
+            ) {
+              const startValue = controller.getValue();
+              const thumbCenterY = trackRect.bottom - (startValue / 100) * trackRect.height;
+              thumbGrabOffsetYRef.current = event.clientY - thumbCenterY;
+              thumbDragStartValueRef.current = startValue;
+              lastThumbDragValueRef.current = startValue;
+              thumbDragChangedRef.current = false;
+              thumbCommitSessionRef.current = { committed: false };
+            } else {
+              thumbGrabOffsetYRef.current = null;
+              thumbDragStartValueRef.current = null;
+              lastThumbDragValueRef.current = null;
+              thumbDragChangedRef.current = false;
+              thumbCommitSessionRef.current = null;
+            }
+
             const canvas = canvasRef.current;
             if (!canvas) return;
             const rect = canvas.getBoundingClientRect();
@@ -657,7 +795,7 @@ export function SunflowerFader({
           )}
         >
           <div className="absolute inset-x-0" style={SLIDER_TRACK_BOUNDS_STYLE}>
-            <SliderTrack className="h-full w-full rounded-none bg-transparent">
+            <SliderTrack ref={trackRef} className="h-full w-full rounded-none bg-transparent">
               <SliderThumb
                 aria-label={label}
                 className={cn(
