@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ExperimentDefinition } from "@/lib/define-experiment";
 import {
   createInitialSimState,
+  getHeadHitArea,
   getHeadNormalizedCardPos,
   isPointOnHead,
   stepSimState,
@@ -22,6 +23,7 @@ import {
   CARD_WIDTH,
   HEAD_CARD_Y_MAX,
   HEAD_CARD_Y_MIN,
+  TRACK_HEIGHT,
 } from "./types";
 
 describe("SunflowerFader SSR & ui-sdk wiring", () => {
@@ -32,6 +34,8 @@ describe("SunflowerFader SSR & ui-sdk wiring", () => {
     expect(html).toContain('data-orientation="vertical"');
     expect(html).toContain('data-slot="slider-control"');
     expect(html).toContain('data-slot="slider-track"');
+    expect(html).toContain('data-slot="slider-indicator"');
+    expect(html).toContain("var(--slider-thumb-position)");
     expect(html).toContain('data-slot="slider-thumb"');
     expect(html).toContain('aria-label="Sunflower bloom"');
     expect(html).toContain('role="slider"');
@@ -209,6 +213,117 @@ describe("colorAndCurves", () => {
     expect(blooming.skyTop.b).toBeGreaterThan(wilted.skyTop.b);
     expect(blooming.petalOuter.g).toBeGreaterThan(wilted.petalOuter.g);
     expect(rgbToCss(wilted.paperBg)).toBe("rgb(245, 242, 234)");
+  });
+});
+
+describe("Sunflower interaction dynamics", () => {
+  const idle = { dragging: false, hoverHead: false, pointerCanvas: null, reducedMotion: false };
+  const yAt = (value: number) => BLEED_Y + HEAD_CARD_Y_MIN - (TRACK_HEIGHT * value) / 100;
+
+  it("covers open petals and flattens the hit area when the disk faces the ground", () => {
+    const open = createInitialSimState(100).head;
+    const wilted = createInitialSimState(0).head;
+    expect(isPointOnHead(open.center.x + 7, open.center.y + 61, open)).toBe(true);
+    expect(isPointOnHead(open.center.x + 62, open.center.y + 62, open)).toBe(false);
+    const { rx, ry } = getHeadHitArea(wilted);
+    expect(ry).toBeLessThan(rx);
+    expect(isPointOnHead(wilted.center.x + 34, wilted.center.y, wilted)).toBe(true);
+    expect(isPointOnHead(wilted.center.x, wilted.center.y - 40, wilted)).toBe(false);
+  });
+
+  it("uses the original petal grip from the first move and only interpolates accepted steps", () => {
+    const sim = createInitialSimState(100);
+    const drag = {
+      ...idle,
+      dragging: true,
+      targetValue: 47,
+      grabOffset: { x: 7, y: 61 },
+      pointerCanvas: { x: sim.head.center.x + 7, y: yAt(47.3) + 61 },
+    };
+    stepSimState(sim, 1 / 120, drag);
+    expect(sim.head.center.y).toBeCloseTo(yAt(47.3), 5);
+    expect(sim.targetValue).toBe(47);
+    stepSimState(sim, 1 / 60, { ...drag, targetValue: 55 });
+    expect(sim.head.center.y).toBeCloseTo(yAt(55), 5);
+    stepSimState(sim, 1 / 60, {
+      ...drag,
+      targetValue: 100,
+      pointerCanvas: { x: 160, y: yAt(100) + 1 },
+    });
+    expect(sim.head.center.y).toBeLessThan(yAt(100));
+  });
+
+  it("glides consistently at different frame rates and reverses without crossing the target", () => {
+    const samples = [30, 60, 120].map((fps) => {
+      const sim = createInitialSimState(0);
+      for (let i = 0; i < fps / 10; i++) stepSimState(sim, 1 / fps, { ...idle, targetValue: 100 });
+      const first = sim.displayValue;
+      for (let i = 0; i < fps; i++) {
+        const prev = sim.displayValue;
+        stepSimState(sim, 1 / fps, { ...idle, targetValue: 30 });
+        expect(sim.displayValue).toBeLessThanOrEqual(prev);
+        expect(sim.displayValue).toBeGreaterThanOrEqual(30);
+      }
+      expect(sim.displayValue).toBe(30);
+      return first;
+    });
+    expect(Math.max(...samples) - Math.min(...samples)).toBeLessThan(0.001);
+  });
+
+  it("lets leaves, disk and petals trail a fast lift, then settles without moving the value", () => {
+    const moving = createInitialSimState(20);
+    const rest = createInitialSimState(90);
+    const input = { ...idle, targetValue: 90 };
+    stepSimState(moving, 1 / 60, { ...input, dragging: true });
+    stepSimState(rest, 1 / 60, input);
+    expect(moving.head.pitch).toBeLessThan(rest.head.pitch - 0.05);
+    expect(moving.head.petalFlex).toBeGreaterThan(0.1);
+    expect(Math.abs((moving.leaves[3]?.angle ?? 0) - (rest.leaves[3]?.angle ?? 0))).toBeGreaterThan(
+      0.1,
+    );
+    for (let i = 0; i < 75; i++) {
+      stepSimState(moving, 1 / 60, input);
+      stepSimState(rest, 1 / 60, input);
+      expect(moving.displayValue).toBe(90);
+      expect(moving.stem.at(-1)?.x).toBeCloseTo(moving.head.neck.x, 5);
+    }
+    expect(moving.head.pitch).toBeCloseTo(rest.head.pitch, 4);
+    expect(moving.head.petalFlex).toBeCloseTo(0, 4);
+    expect(moving.leaves[3]?.angle).toBeCloseTo(rest.leaves[3]?.angle ?? 0, 3);
+  });
+
+  it("returns through neutral after lateral release and clears all inertia in reduced motion", () => {
+    const sim = createInitialSimState(100);
+    const rest = createInitialSimState(100);
+    const input = { ...idle, targetValue: 100 };
+    for (let i = 0; i < 30; i++) {
+      stepSimState(sim, 1 / 60, { ...input, dragging: true, pointerCanvas: { x: 300, y: 10 } });
+      stepSimState(rest, 1 / 60, input);
+    }
+    expect(sim.head.center.x - rest.head.center.x).toBeGreaterThan(8);
+    for (let i = 0; i < 12; i++) {
+      stepSimState(sim, 1 / 60, input);
+      stepSimState(rest, 1 / 60, input);
+    }
+    expect(sim.head.center.x - rest.head.center.x).toBeLessThan(-0.5);
+    stepSimState(sim, 0, { ...idle, targetValue: 63, reducedMotion: true });
+    const still = createInitialSimState(63);
+    expect(sim.head).toEqual(still.head);
+    expect(sim.leaves).toEqual(still.leaves);
+    expect(sim.valueVelocity).toBe(0);
+  });
+
+  it("sends a visiting bee away on a close drag even when the flower stays in bloom", () => {
+    const sim = createInitialSimState(96);
+    const input = { ...idle, targetValue: 96 };
+    for (let i = 0; i < 420 && sim.insect.hovering < 0.9; i++) stepSimState(sim, 1 / 60, input);
+    expect(sim.insect.hovering).toBeGreaterThanOrEqual(0.9);
+    const { x, y } = sim.insect;
+    stepSimState(sim, 1 / 60, { ...input, dragging: true, pointerCanvas: { x, y } });
+    expect(Math.hypot(sim.insect.x - x, sim.insect.y - y)).toBeLessThan(4);
+    for (let i = 0; i < 100; i++) stepSimState(sim, 1 / 60, input);
+    expect(sim.insect.active).toBe(false);
+    expect(sim.displayValue).toBe(96);
   });
 });
 
@@ -613,6 +728,7 @@ describe("renderSunflowerFrame mobile GPU budget", () => {
       clips: number;
     }
 
+    let spritePaints = 0;
     const createMockCanvas = (counters?: Counters) => {
       const canvas = {
         width: CANVAS_WIDTH * 2,
@@ -665,6 +781,7 @@ describe("renderSunflowerFrame mobile GPU budget", () => {
           if (counters) counters.clips++;
         },
         fill() {
+          if (!counters) spritePaints++;
           if (counters) {
             counters.fills++;
             if (this.shadowBlur > 0) counters.shadowBlurDraws++;
@@ -747,6 +864,7 @@ describe("renderSunflowerFrame mobile GPU budget", () => {
       // Warm up one-time sprite/texture caches on frame 0
       renderSunflowerFrame(main.ctx as unknown as CanvasRenderingContext2D, sim, 2);
 
+      spritePaints = 0;
       // Measure steady-state idle frame
       counters.fills = 0;
       counters.strokes = 0;
@@ -771,6 +889,17 @@ describe("renderSunflowerFrame mobile GPU budget", () => {
       expect(counters.fills + counters.strokes).toBeLessThan(120);
       // Only card/bottom/stem/outside-shadow clips on idle (0 per-leaf complex clips)
       expect(counters.clips).toBeLessThanOrEqual(6);
+
+      expect(spritePaints).toBe(0);
+      const drag = { dragging: true, hoverHead: false, pointerCanvas: null, reducedMotion: false };
+      stepSimState(sim, 1 / 60, { ...drag, targetValue: 68 });
+      renderSunflowerFrame(main.ctx as unknown as CanvasRenderingContext2D, sim, 2);
+      const incrementalPaints = spritePaints;
+      expect(incrementalPaints).toBeGreaterThan(0);
+      spritePaints = 0;
+      stepSimState(sim, 1 / 60, { ...drag, targetValue: 0 });
+      renderSunflowerFrame(main.ctx as unknown as CanvasRenderingContext2D, sim, 2);
+      expect(spritePaints).toBeGreaterThanOrEqual(incrementalPaints * 4);
 
       // Releasing leaf sprite cache on unmount resets buffers and re-bakes cleanly on remount
       releaseLeafSpriteCache(sim);

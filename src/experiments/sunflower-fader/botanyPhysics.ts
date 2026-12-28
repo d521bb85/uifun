@@ -19,9 +19,11 @@ import {
   type HeadPose,
   type InsectState,
   type Particle,
+  type Point2D,
   type SimStepInput,
   type StemNode,
   type SunflowerSimState,
+  TRACK_HEIGHT,
 } from "./types";
 
 const STEM_SEGMENTS = 48;
@@ -36,7 +38,16 @@ const STEM_MID_T = Float64Array.from(
   (_, i) => (i + 0.5) / STEM_SEGMENTS,
 );
 const STEM_MID_SIN_PI = Float64Array.from(STEM_MID_T, (t) => Math.sin(Math.PI * t));
-const LEAF_COUNT = 10;
+const STEM_PROFILE = Array.from({ length: STEM_SEGMENTS + 1 }, (_, i) => {
+  const t = i / STEM_SEGMENTS;
+  return {
+    t,
+    sinPi: Math.sin(Math.PI * t),
+    taper: t ** 0.82,
+    sway: t ** 1.45,
+    slope: 1.45 * t ** 0.45,
+  };
+});
 
 interface LeafBlueprint {
   id: number;
@@ -335,6 +346,7 @@ interface InsectFlightPlan {
   approachArcY: number;
   hoverOffX: number;
   hoverOffY: number;
+  hoverTarget: Point2D;
   departLiftY: number;
   departArcY: number;
   endX: number;
@@ -367,17 +379,46 @@ interface InsectFlightPlan {
   fleeEndY: number;
 }
 
+interface Spring {
+  position: number;
+  velocity: number;
+}
+
+function spring(position = 0): Spring {
+  return { position, velocity: 0 };
+}
+
+// Exact solution of a damped spring over one frame. Decay and frequency are in seconds⁻¹.
+function follow(s: Spring, target: number, decay: number, frequency: number, dt: number): number {
+  const x = s.position - target;
+  if (Math.abs(x) < 0.00001 && Math.abs(s.velocity) < 0.0001) {
+    s.velocity = 0;
+    s.position = target;
+  } else {
+    const envelope = Math.exp(-decay * dt);
+    const c = Math.cos(frequency * dt);
+    const k = Math.sin(frequency * dt) / frequency;
+    const v = s.velocity;
+    s.position = target + envelope * (x * c + (v + decay * x) * k);
+    s.velocity = envelope * (v * c - (decay * v + (decay * decay + frequency * frequency) * x) * k);
+  }
+  return s.position;
+}
+
 interface InternalState {
   rng: () => number;
   nextInsectKind: "bee" | "butterfly";
   insectPlan: InsectFlightPlan | null;
   leafWavePhase: number;
   grassWavePhase: number;
-  wasDragging: boolean;
-  dragGrabOffsetX: number;
-  dragGrabOffsetY: number;
-  overdragY: number;
-  dragSwayX: number;
+  grabOffset: Point2D | null;
+  stretch: Spring;
+  sway: Spring;
+  headLift: Spring;
+  petalLift: Spring;
+  leafPostures: Spring[];
+  gazeYaw: Spring;
+  gazePitch: Spring;
   neutralHeadX: number;
 }
 
@@ -390,11 +431,14 @@ function createInternalState(): InternalState {
     insectPlan: null,
     leafWavePhase: 0,
     grassWavePhase: 0,
-    wasDragging: false,
-    dragGrabOffsetX: 0,
-    dragGrabOffsetY: 0,
-    overdragY: 0,
-    dragSwayX: 0,
+    grabOffset: null,
+    stretch: spring(),
+    sway: spring(),
+    headLift: spring(),
+    petalLift: spring(),
+    leafPostures: LEAF_BLUEPRINTS.map(() => spring()),
+    gazeYaw: spring(),
+    gazePitch: spring(),
     neutralHeadX: BLEED_X + CARD_WIDTH * 0.5,
   };
 }
@@ -711,6 +755,7 @@ function solveStemBendParam(targetNeckY: number, p0y: number, stemLength: number
 function buildStemAndPose(
   state: SunflowerSimState,
   internal: InternalState,
+  dt: number,
   reducedMotion: boolean,
 ): void {
   const { phases, wind } = state;
@@ -719,46 +764,35 @@ function buildStemAndPose(
   const headLift = phases.headLift;
   const vitality = clamp01(phases.warmth * 0.38 + grow * 0.62);
 
-  // 1. Exact 1:1 vertical tracking of head center from HEAD_CARD_Y_MIN (0%) to HEAD_CARD_Y_MAX (100%)
-  // plus subtle rubber-band stretch when overdragging past 0% or 100%
-  const breathY = reducedMotion ? 0 : Math.sin(state.time * 0.72) * 1.2;
-  const headCardY = lerp(HEAD_CARD_Y_MIN, HEAD_CARD_Y_MAX, v) + breathY + internal.overdragY;
-  const headCenterY = BLEED_Y + headCardY;
+  const headCenterY = BLEED_Y + HEAD_CARD_Y_MIN - TRACK_HEIGHT * v + internal.stretch.position;
 
-  // 2. Head faces straight down into the ground at low values (-1.56 rad), lifting smoothly to face the user (0 rad)
   const gentleNod = reducedMotion ? 0 : Math.sin(state.time * 0.82 + 0.5) * 0.014;
   const pitchLift = smoothstep(0.1, 0.98, headLift) * 0.72 + headLift * 0.28;
-  const basePitch = clamp(
-    lerp(-1.56, 0, pitchLift) + gentleNod * lerp(0.25, 1, headLift),
-    -1.56,
-    0.16,
-  );
+  const basePitch = lerp(-1.56, 0, pitchLift) + gentleNod * lerp(0.25, 1, headLift);
+  const nod = clamp(internal.headLift.position - headLift, -0.13, 0.13);
 
   const bloomFactor = clamp01(phases.bloom * 0.78 + headLift * 0.22);
   const headRadius = lerp(35, 74, bloomFactor);
   const diskRadius = lerp(20, 35, clamp01(phases.bloom * 0.68 + headLift * 0.32));
 
-  // 3. Exact neck vertical attachment offset so the stem connects seamlessly into the calyx bell
+  // Exact neck vertical attachment offset so the stem connects seamlessly into the calyx bell
   const cupBackY = -diskRadius * 0.92 * Math.sin(Math.max(0, -basePitch));
   const uprightNeckBlend = smoothstep(0.55, 0.98, headLift);
   const neckOffX = -Math.sin(smoothstep(0.12, 0.96, headLift) * Math.PI) * 4.0;
   const neckOffY = lerp(cupBackY, 14, uprightNeckBlend);
   const neckY = headCenterY + neckOffY;
 
-  // 4. Progressive botanical bending rod anchored at a fixed center root in the meadow.
-  // Dragging down bends the stalk gracefully from the upper neck into a shepherd's crook,
-  // with monotonic turgor settling near 100% and constant arc length through the lower half.
   const p0x = BLEED_X + CARD_WIDTH * 0.5;
   const p0y = BLEED_Y + CARD_HEIGHT + 4;
 
   const windSwayX = reducedMotion ? 0 : wind * lerp(1.8, 2.8, v);
-  const totalSwayX = windSwayX + internal.dragSwayX;
+  const totalSwayX = windSwayX + internal.sway.position;
 
-  // Monotonic turgor length matched C1-smoothly to the vertical drop rate at 100%
-  // (dL/dv = HEAD_CARD_Y_MIN - HEAD_CARD_Y_MAX at v = 1), eliminating any sqrt(1 - v) snap
-  // between 98% and 100%, while holding constant ~381px across the lower half (zero re-stretching).
-  // Subtract breathY so gentle idle vertical breathing floats the stalk without buckling it at 100%.
-  const baseStemLength = STEM_WILTED_LENGTH + STEM_TURGOR_GAIN * v ** STEM_TURGOR_POWER - breathY;
+  // Match the vertical travel rate near 100% so the stalk cannot buckle on release.
+  const baseStemLength =
+    STEM_WILTED_LENGTH +
+    STEM_TURGOR_GAIN * v ** STEM_TURGOR_POWER -
+    internal.stretch.position * smoothstep(0.85, 1, v);
   const stemLength = Math.max(baseStemLength, p0y - neckY);
 
   // Solve bend purely on the zero-sway rod so dy(u) is strictly monotonic everywhere;
@@ -771,12 +805,13 @@ function buildStemAndPose(
   const baseRad = lerp(3.9, 5.4, vitality);
   const tipRad = lerp(1.8, 3.1, vitality);
   const ds = stemLength / STEM_SEGMENTS;
-  const swayPow = 1.45;
 
   let baseCurX = p0x;
   let curY = p0y;
   for (let i = 0; i <= STEM_SEGMENTS; i++) {
-    const t = i / STEM_SEGMENTS;
+    const profile = STEM_PROFILE[i];
+    if (!profile) continue;
+    const { t } = profile;
     if (i > 0) {
       const tMid = STEM_MID_T[i - 1] ?? (i - 0.5) / STEM_SEGMENTS;
       const sinPiMid = STEM_MID_SIN_PI[i - 1] ?? Math.sin(Math.PI * tMid);
@@ -785,18 +820,18 @@ function buildStemAndPose(
       curY -= Math.cos(thMid) * ds;
     }
 
-    const swayOffset = totalSwayX * t ** swayPow;
+    const swayOffset = totalSwayX * profile.sway;
     const x = baseCurX + swayOffset;
     const y = i === STEM_SEGMENTS ? neckY : curY;
 
-    const th = evalStemAngle(t, Math.sin(Math.PI * t), bendParams);
-    const swaySlope = t > 0 ? totalSwayX * swayPow * t ** (swayPow - 1) : 0;
+    const th = evalStemAngle(t, profile.sinPi, bendParams);
+    const swaySlope = totalSwayX * profile.slope;
     const rawTx = stemLength * Math.sin(th) + swaySlope;
     const rawTy = -stemLength * Math.cos(th);
     const tLen = Math.hypot(rawTx, rawTy) || 1;
     const tx = rawTx / tLen;
     const ty = rawTy / tLen;
-    const radius = lerp(baseRad, tipRad, t ** 0.82);
+    const radius = lerp(baseRad, tipRad, profile.taper);
 
     const node = stem[i];
     if (node) {
@@ -821,21 +856,31 @@ function buildStemAndPose(
   if (!reducedMotion && state.pointerCanvas && state.hoverHead && !state.dragging) {
     const dx = clamp((state.pointerCanvas.x - headCenterX) / 120, -1, 1);
     const dy = clamp((state.pointerCanvas.y - headCenterY) / 120, -1, 1);
-    const gazeWeight = 0.08 * lerp(0.15, 1.0, headLift);
+    const gazeWeight = 0.16 * lerp(0.15, 1.0, headLift);
     gazeYaw = dx * gazeWeight;
     gazePitch = -dy * gazeWeight * 0.55;
   }
 
-  const pitch = clamp(basePitch + gazePitch, -1.56, 0.16);
-  const dragYaw = clamp(internal.dragSwayX * 0.011, -0.16, 0.16) * headLift;
-  const yaw = clamp(gazeYaw + dragYaw + (reducedMotion ? 0 : wind * 0.025 * headLift), -0.35, 0.35);
+  const pitch = clamp(
+    basePitch + nod + follow(internal.gazePitch, gazePitch, 20, 12, dt),
+    -1.56,
+    0.16,
+  );
+  const dragYaw = clamp(internal.sway.position * 0.011, -0.16, 0.16) * headLift;
+  const yaw = clamp(
+    follow(internal.gazeYaw, gazeYaw, 20, 12, dt) +
+      dragYaw +
+      (reducedMotion ? 0 : wind * 0.025 * headLift),
+    -0.35,
+    0.35,
+  );
 
   // Gentle roll following calm stem poise & slow breeze
   const neckNode = stem[STEM_SEGMENTS];
   const neckTx = neckNode ? neckNode.tx : 0;
   const neckTy = neckNode ? neckNode.ty : -1;
   const uprightLean = Math.atan2(neckTx, Math.max(0.25, -neckTy));
-  const dragRoll = clamp(internal.dragSwayX * 0.008, -0.11, 0.11);
+  const dragRoll = clamp(internal.sway.position * 0.008, -0.11, 0.11);
   const roll =
     clamp(uprightLean * 0.25 * headLift + dragRoll, -0.18, 0.18) +
     (reducedMotion ? 0 : wind * lerp(0.032, 0.022, vitality));
@@ -859,16 +904,17 @@ function buildStemAndPose(
   state.head.petalCurl = petalCurl;
   state.head.petalDroop = petalDroop;
   state.head.petalLength = petalLength;
+  state.head.petalFlex = clamp((headLift - internal.petalLift.position) * 0.86, -0.18, 0.18);
   state.head.vitality = headVitality;
 
-  // 5. Build the 10 permanent alternating leaves along the stem with calm slow breeze sway
   const leaves = state.leaves;
   const leafUnfurl = phases.leafUnfurl;
   const earlyTurgor = clamp01(phases.warmth * 0.4 + leafUnfurl * 0.6);
 
-  for (let i = 0; i < LEAF_COUNT; i++) {
+  for (let i = 0; i < LEAF_BLUEPRINTS.length; i++) {
     const bp = LEAF_BLUEPRINTS[i];
-    if (!bp) continue;
+    const posture = internal.leafPostures[i];
+    if (!bp || !posture) continue;
 
     // Sample stem node smoothly at bp.stemT
     const exactIdx = bp.stemT * STEM_SEGMENTS;
@@ -900,21 +946,28 @@ function buildStemAndPose(
     );
     const lenT = localUnfurl <= 0 ? 0 : localUnfurl >= 1 ? 1 : localUnfurl ** bp.lenGamma;
     const widthT = localUnfurl <= 0 ? 0 : localUnfurl >= 1 ? 1 : localUnfurl ** bp.widthGamma;
-    const postureT = localUnfurl <= 0 ? 0 : localUnfurl >= 1 ? 1 : localUnfurl ** bp.postureGamma;
+    const restingPosture =
+      localUnfurl <= 0 ? 0 : localUnfurl >= 1 ? 1 : localUnfurl ** bp.postureGamma;
 
-    // Calm, slow botanical sway using integrated phase so changing slider value never jumps wave phase
+    if (reducedMotion) {
+      posture.position = restingPosture;
+      posture.velocity = 0;
+    }
+    // Broad lower blades carry more inertia than the small leaves near the tip.
+    const flex = follow(posture, restingPosture, 9 + bp.stemT * 6, 13 + bp.stemT * 11, dt);
+    const lag = clamp(flex - restingPosture, -0.13, 0.13);
+    const postureT = restingPosture + lag * 0.4;
     const leafSway = reducedMotion
       ? 0
       : Math.sin(internal.leafWavePhase + bp.phase) * lerp(0.032, 0.048, v) +
-        wind * lerp(0.022, 0.032, v) * (bp.side === 1 ? 1 : 0.85);
+        wind * lerp(0.022, 0.032, v) * (bp.side === 1 ? 1 : 0.85) +
+        clamp(internal.sway.velocity * 0.00065 * bp.stemT, -0.08, 0.08);
 
     // Petiole vector: arches outward then droops downward at 0%, ascends gracefully outward at 100%
     const petioleLen = lerp(bp.petioleWilted, bp.petioleLush, lenT);
     const petioleOutX = bp.side * lerp(0.68, 0.84, postureT);
     const petioleOutY = lerp(0.73, bp.petioleLushLift, postureT);
-    const pNorm = Math.hypot(petioleOutX, petioleOutY) || 1;
-
-    const petioleAngle = Math.atan2(petioleOutY / pNorm, petioleOutX / pNorm) + leafSway * 0.4;
+    const petioleAngle = Math.atan2(petioleOutY, petioleOutX) + leafSway * 0.4;
     const petioleEndX = attachX + Math.cos(petioleAngle) * petioleLen;
     const petioleEndY = attachY + Math.sin(petioleAngle) * petioleLen;
 
@@ -926,7 +979,7 @@ function buildStemAndPose(
     while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
 
-    const bladeAngle = wiltedBladeAngle + angleDiff * postureT + leafSway;
+    const bladeAngle = wiltedBladeAngle + angleDiff * (restingPosture + lag) + leafSway;
 
     const length = lerp(bp.lengthWilted, bp.lengthLush, lenT);
     const width = lerp(bp.widthWilted, bp.widthLush, widthT);
@@ -1095,6 +1148,7 @@ function spawnInsectFlight(state: SunflowerSimState, internal: InternalState): v
       approachArcY,
       hoverOffX,
       hoverOffY,
+      hoverTarget: { ...head.center },
       departLiftY: 24 + rng() * 18,
       departArcY: 12 + rng() * 18,
       endX,
@@ -1178,6 +1232,7 @@ function spawnInsectFlight(state: SunflowerSimState, internal: InternalState): v
     approachArcY: 0,
     hoverOffX: 0,
     hoverOffY: 0,
+    hoverTarget: { ...head.center },
     departLiftY: 0,
     departArcY: 0,
     endX,
@@ -1279,7 +1334,7 @@ function updateInsect(
     insect.opacity = 0;
     insect.hovering = 0;
     insect.glide = 0;
-    if (allowPollinator) {
+    if (allowPollinator && !state.dragging) {
       insect.cooldown -= dt;
       if (insect.cooldown <= 0) {
         spawnInsectFlight(state, internal);
@@ -1297,7 +1352,10 @@ function updateInsect(
     return;
   }
 
-  if (!plan.fleeing && !allowPollinator) {
+  const pointer = state.pointerCanvas;
+  const disturbed =
+    state.dragging && pointer && Math.hypot(pointer.x - insect.x, pointer.y - insect.y) < 55;
+  if (!plan.fleeing && (!allowPollinator || disturbed)) {
     const outsideCard =
       insect.x < BLEED_X - 16 || insect.x > BLEED_X + CARD_WIDTH + 16 || insect.y < BLEED_Y - 16;
     if (outsideCard) {
@@ -1383,8 +1441,12 @@ function updateInsect(
   let nextY = prevY;
 
   if (plan.kind === "bee") {
-    const hoverX = head.center.x + plan.hoverOffX;
-    const hoverY = head.center.y + plan.hoverOffY;
+    const response = 1 - Math.exp(-7 * dt);
+    const target = plan.hoverTarget;
+    target.x += (head.center.x - target.x) * response;
+    target.y += (head.center.y - target.y) * response;
+    const hoverX = target.x + plan.hoverOffX;
+    const hoverY = target.y + plan.hoverOffY;
 
     if (plan.elapsed < plan.approachDuration) {
       const t = clamp01(plan.elapsed / plan.approachDuration);
@@ -1556,6 +1618,7 @@ export function createInitialSimState(initialValue: number): SunflowerSimState {
       petalCurl: 0.5,
       petalDroop: 0.5,
       petalLength: 30,
+      petalFlex: 0,
       vitality: phases.raw,
     },
     clouds: createInitialClouds(),
@@ -1567,7 +1630,9 @@ export function createInitialSimState(initialValue: number): SunflowerSimState {
   const internal = createInternalState();
   internalMap.set(state, internal);
 
-  buildStemAndPose(state, internal, true);
+  internal.headLift.position = phases.headLift;
+  internal.petalLift.position = phases.headLift;
+  buildStemAndPose(state, internal, 0, true);
   updateEnvironment(state, internal, 0, true);
   return state;
 }
@@ -1587,98 +1652,85 @@ export function stepSimState(state: SunflowerSimState, dtRaw: number, input: Sim
     state.valueVelocity = 0;
     state.wind = 0;
     state.gust = 0;
-    internal.wasDragging = false;
-    internal.dragGrabOffsetX = 0;
-    internal.dragGrabOffsetY = 0;
-    internal.overdragY = 0;
-    internal.dragSwayX = 0;
     state.phases = computePhasedProgress(state.displayValue / 100);
-    buildStemAndPose(state, internal, true);
-    updateEnvironment(state, internal, dt, true);
+    internal.grabOffset = null;
+    internal.stretch = spring();
+    internal.sway = spring();
+    internal.headLift = spring(state.phases.headLift);
+    internal.petalLift = spring(state.phases.headLift);
+    internal.gazeYaw = spring();
+    internal.gazePitch = spring();
+    buildStemAndPose(state, internal, 0, true);
+    updateEnvironment(state, internal, 0, true);
     return;
   }
 
   state.time += dt;
 
-  // Critically damped direct tracking while dragging; smooth overdamped glide otherwise (zero bounce)
+  if (input.dragging && input.pointerCanvas) {
+    const pointer = input.pointerCanvas;
+    internal.grabOffset =
+      input.grabOffset ??
+      internal.grabOffset ??
+      (isPointOnHead(pointer.x, pointer.y, state.head)
+        ? { x: pointer.x - state.head.center.x, y: pointer.y - state.head.center.y }
+        : { x: 0, y: 0 });
+  } else {
+    internal.grabOffset = null;
+  }
+
   const prevDisplay = state.displayValue;
-  const delta = state.targetValue - state.displayValue;
+  const delta = state.targetValue - prevDisplay;
   if (input.dragging) {
-    if (Math.abs(delta) < 0.2) {
-      state.displayValue = state.targetValue;
-    } else {
-      const alpha = 1 - Math.exp(-32 * dt);
-      state.displayValue = clamp(state.displayValue + delta * alpha, 0, 100);
+    state.displayValue = state.targetValue;
+    if (input.pointerCanvas && input.grabOffset) {
+      const y = input.pointerCanvas.y - input.grabOffset.y;
+      const continuous = clamp01((BLEED_Y + HEAD_CARD_Y_MIN - y) / TRACK_HEIGHT) * 100;
+      // Only interpolate inside the accepted slider step. Controlled or canceled changes still win.
+      if (Math.round(continuous) === state.targetValue) state.displayValue = continuous;
     }
+    state.valueVelocity = dt > 0 ? (state.displayValue - prevDisplay) / dt : 0;
   } else if (Math.abs(delta) < 0.02) {
     state.displayValue = state.targetValue;
+    state.valueVelocity = 0;
   } else {
-    const alpha = 1 - Math.exp(-12 * dt);
-    state.displayValue = clamp(state.displayValue + delta * alpha, 0, 100);
+    // A critically damped glide keeps its velocity on repeated key presses without overshooting.
+    const rate = 25;
+    const velocity = delta * clamp(state.valueVelocity / delta, 0, rate);
+    const impulse = (rate * delta - velocity) * dt;
+    const envelope = Math.exp(-rate * dt);
+    state.displayValue = state.targetValue - (delta + impulse) * envelope;
+    state.valueVelocity = (velocity + rate * impulse) * envelope;
   }
-  state.valueVelocity = dt > 0 ? (state.displayValue - prevDisplay) / dt : 0;
 
-  state.phases = computePhasedProgress(state.displayValue / 100);
+  if (prevDisplay !== state.displayValue) {
+    state.phases = computePhasedProgress(state.displayValue / 100);
+  }
+  follow(internal.headLift, state.phases.headLift, 11, 15, dt);
+  follow(internal.petalLift, internal.headLift.position, 14, 23, dt);
 
   // Integrate wave phases incrementally so changing slider value never causes grass/leaf phase jumps
   const meadowVitality = clamp01(state.phases.warmth * 0.5 + state.phases.leafUnfurl * 0.5);
   internal.leafWavePhase += dt * lerp(0.75, 0.95, state.phases.raw);
   internal.grassWavePhase += dt * lerp(0.72, 0.96, meadowVitality);
 
-  // Capture initial grab offset when pressing on the head so off-center drags trigger overdrag right at 0%/100%
-  if (input.dragging && !internal.wasDragging) {
-    if (input.pointerCanvas) {
-      const nearHead =
-        Math.abs(input.pointerCanvas.y - state.head.center.y) < 58 &&
-        Math.abs(input.pointerCanvas.x - state.head.center.x) < 64;
-      if (nearHead) {
-        internal.dragGrabOffsetX = clamp(input.pointerCanvas.x - state.head.center.x, -44, 44);
-        internal.dragGrabOffsetY = clamp(input.pointerCanvas.y - state.head.center.y, -48, 48);
-      } else {
-        internal.dragGrabOffsetX = 0;
-        internal.dragGrabOffsetY = 0;
-      }
-    } else {
-      internal.dragGrabOffsetX = 0;
-      internal.dragGrabOffsetY = 0;
-    }
-  } else if (!input.dragging) {
-    internal.dragGrabOffsetX = 0;
-    internal.dragGrabOffsetY = 0;
-  }
-  internal.wasDragging = input.dragging;
-
-  // Subtle rubber-band stretch past 0%/100% AND gentle left-right pointer follow across the whole drag
   let targetOverY = 0;
   let targetDragX = 0;
-  if (input.dragging && input.pointerCanvas) {
-    const effY = input.pointerCanvas.y - internal.dragGrabOffsetY;
-    const topStopY = BLEED_Y + HEAD_CARD_Y_MAX;
-    const botStopY = BLEED_Y + HEAD_CARD_Y_MIN;
-    if (state.targetValue >= 99.9 && effY < topStopY) {
-      const pull = topStopY - effY;
-      targetOverY = -13 * (pull / (pull + 64));
-    } else if (state.targetValue <= 0.1 && effY > botStopY) {
-      const pull = effY - botStopY;
-      targetOverY = 12 * (pull / (pull + 64));
+  if (internal.grabOffset && input.pointerCanvas) {
+    const y = input.pointerCanvas.y - internal.grabOffset.y;
+    const top = BLEED_Y + HEAD_CARD_Y_MAX;
+    const bottom = BLEED_Y + HEAD_CARD_Y_MIN;
+    if (state.targetValue === 100 && y < top) {
+      targetOverY = (-13 * (top - y)) / (top - y + 64);
+    } else if (state.targetValue === 0 && y > bottom) {
+      targetOverY = (12 * (y - bottom)) / (y - bottom + 64);
     }
 
-    const neutralX = internal.neutralHeadX;
-    const effX = input.pointerCanvas.x - internal.dragGrabOffsetX;
-    const dx = effX - neutralX;
-    targetDragX = Math.sign(dx) * 15 * (Math.abs(dx) / (Math.abs(dx) + 75));
+    const dx = input.pointerCanvas.x - internal.grabOffset.x - internal.neutralHeadX;
+    targetDragX = (19 * dx) / (Math.abs(dx) + 70);
   }
-
-  const overAlphaY = 1 - Math.exp(-(input.dragging ? 20 : 12) * dt);
-  const dragAlphaX = 1 - Math.exp(-(input.dragging ? 16 : 9) * dt);
-  internal.overdragY += (targetOverY - internal.overdragY) * overAlphaY;
-  internal.dragSwayX += (targetDragX - internal.dragSwayX) * dragAlphaX;
-  if (!input.dragging && Math.abs(internal.overdragY) < 0.02) {
-    internal.overdragY = 0;
-  }
-  if (!input.dragging && Math.abs(internal.dragSwayX) < 0.02) {
-    internal.dragSwayX = 0;
-  }
+  follow(internal.stretch, targetOverY, input.dragging ? 34 : 12, 18, dt);
+  follow(internal.sway, targetDragX, input.dragging ? 26 : 9, 16, dt);
 
   // Slow, serene rolling breeze (5-9s periods, zero sudden gusts or shaking)
   const slowWave1 = Math.sin(state.time * 0.68);
@@ -1687,15 +1739,26 @@ export function stepSimState(state: SunflowerSimState, dtRaw: number, input: Sim
   state.wind = slowWave1 * 0.45 + slowWave2 * 0.25 + slowDrift * 0.3;
   state.gust = 0;
 
-  buildStemAndPose(state, internal, false);
+  buildStemAndPose(state, internal, dt, false);
   updateEnvironment(state, internal, dt, false);
 }
 
-export function isPointOnHead(canvasX: number, canvasY: number, head: HeadPose, pad = 12): boolean {
-  const dx = canvasX - head.center.x;
-  const dy = canvasY - head.center.y;
-  const hitRadius = Math.max(head.radius, 36) + pad;
-  return dx * dx + dy * dy <= hitRadius * hitRadius;
+export function getHeadHitArea(head: HeadPose, pad = 8) {
+  const rx = head.radius + pad;
+  const ry =
+    Math.max(
+      26,
+      head.radius * Math.cos(head.pitch) +
+        head.petalLength * head.petalDroop * Math.abs(Math.sin(head.pitch)) * 0.8,
+    ) + pad;
+  return { rx, ry };
+}
+
+export function isPointOnHead(canvasX: number, canvasY: number, head: HeadPose, pad = 8): boolean {
+  const { rx, ry } = getHeadHitArea(head, pad);
+  const dx = (canvasX - head.center.x) / rx;
+  const dy = (canvasY - head.center.y) / ry;
+  return dx * dx + dy * dy <= 1;
 }
 
 export function getHeadNormalizedCardPos(head: HeadPose): { xPct: number; yPct: number } {

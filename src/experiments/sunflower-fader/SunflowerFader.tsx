@@ -4,6 +4,7 @@ import {
   createSliderController,
   Slider,
   SliderControl,
+  SliderIndicator,
   SliderThumb,
   SliderTrack,
   SliderValue,
@@ -23,7 +24,7 @@ import { useStageActive } from "@/components/stage/StageContext";
 import { cn } from "@/lib/cn";
 import {
   createInitialSimState,
-  getHeadNormalizedCardPos,
+  getHeadHitArea,
   isPointOnHead,
   stepSimState,
 } from "./botanyPhysics";
@@ -39,8 +40,10 @@ import {
   CARD_WIDTH,
   HEAD_CARD_Y_MAX,
   HEAD_CARD_Y_MIN,
+  type HeadPose,
   type Point2D,
   type SunflowerSimState,
+  TRACK_HEIGHT,
 } from "./types";
 
 export interface SunflowerFaderProps {
@@ -68,6 +71,31 @@ export function computeVerticalSliderValue(
   const effectiveY = clientY - grabOffsetY;
   const trackBottom = trackTop + trackHeight;
   return Math.round(clamp((trackBottom - effectiveY) / trackHeight, 0, 1) * 100);
+}
+
+interface Gesture {
+  pointerId: number;
+  source: "touch" | "pen" | "mouse";
+  origin: Point2D;
+  grabOffset: Point2D;
+  moved: boolean;
+  thumb: { start: number; last: number; committed: boolean } | null;
+}
+
+function toCanvasPoint(event: globalThis.PointerEvent, rect: DOMRect): Point2D {
+  return {
+    x: ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH,
+    y: ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT,
+  };
+}
+
+// The SDK positions the thumb at the accepted value. Its hit area follows the painted flower
+// even during a track glide or elastic pull. Percentages keep it aligned on small cards.
+function headTransform(head: HeadPose): string {
+  const { rx, ry } = getHeadHitArea(head);
+  const dx = ((head.center.x - CANVAS_WIDTH / 2) / CARD_WIDTH) * 100;
+  const dy = ((head.center.y - BLEED_Y - HEAD_CARD_Y_MIN) / TRACK_HEIGHT) * 100;
+  return `translate(${dx.toFixed(1)}%, calc(var(--slider-thumb-position) + ${dy.toFixed(1)}%)) scale(${((2 * rx) / CARD_WIDTH).toFixed(3)}, ${((2 * ry) / TRACK_HEIGHT).toFixed(3)})`;
 }
 
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
@@ -124,16 +152,23 @@ export function SunflowerFader({
   const [initialValue] = useState(() => clamp(isControlled ? value : defaultValue, 0, 100));
 
   const [controller] = useState(() => createSliderController<number>());
-  const [hoveringHead, setHoveringHead] = useState(false);
   const [keyboardFocus, setKeyboardFocus] = useState(false);
-  const [reducedMotion, setReducedMotion] = useState(false);
-  const [pageVisible, setPageVisible] = useState(true);
+  const [reducedMotion, setReducedMotion] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true,
+  );
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
 
   const stageActive = useStageActive();
-  const animateLoop = stageActive && pageVisible && !reducedMotion;
+  const visible = stageActive && pageVisible;
+  const animateLoop = visible && !reducedMotion;
 
   const frameRef = useRef<HTMLDivElement | null>(null);
   const controlRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -145,9 +180,7 @@ export function SunflowerFader({
     simRef.current = createInitialSimState(initialValue);
   }
   const initialSim = simRef.current;
-  const [initialHeadDx] = useState(
-    () => `${Math.round(getHeadNormalizedCardPos(initialSim.head).xPct - 50)}%`,
-  );
+  const [initialTransform] = useState(() => headTransform(initialSim.head));
 
   const isControlledRef = useRef(isControlled);
   isControlledRef.current = isControlled;
@@ -157,74 +190,54 @@ export function SunflowerFader({
     targetValueRef.current = controlledValue;
   }
 
-  const animateLoopRef = useRef(animateLoop);
-  animateLoopRef.current = animateLoop;
+  const staticFrameRef = useRef(false);
+  staticFrameRef.current = visible && reducedMotion;
 
   const onValueCommitRef = useRef(onValueCommit);
   onValueCommitRef.current = onValueCommit;
 
   const pointerCanvasRef = useRef<Point2D | null>(null);
-  const pressOriginClientRef = useRef<Point2D | null>(null);
-  const activePointerIdRef = useRef<number | null>(null);
-  const hasDraggedRef = useRef(false);
-  const thumbGrabOffsetYRef = useRef<number | null>(null);
-  const thumbDragStartValueRef = useRef<number | null>(null);
-  const lastThumbDragValueRef = useRef<number | null>(null);
-  const thumbDragChangedRef = useRef(false);
-  const thumbCommitSessionRef = useRef<{ committed: boolean } | null>(null);
+  const gestureRef = useRef<Gesture | null>(null);
   const correctingDragRef = useRef(false);
-  const hoverHeadRef = useRef(false);
-  const reducedMotionRef = useRef(false);
   const wheelAccumRef = useRef(0);
   const wheelCommitTimerRef = useRef<number | null>(null);
+  const pendingWheelValueRef = useRef<number | null>(null);
   const lastModalityRef = useRef<"keyboard" | "pointer">("pointer");
-  const lastHeadDxRef = useRef<string | null>(initialHeadDx);
+  const lastTransformRef = useRef(initialTransform);
 
-  const syncHeadOffset = useCallback((sim: SunflowerSimState) => {
-    const frameEl = frameRef.current;
-    if (!frameEl) return;
-    const { xPct } = getHeadNormalizedCardPos(sim.head);
-    const quantized = `${Math.round(xPct - 50)}%`;
-    if (lastHeadDxRef.current === quantized) return;
-    lastHeadDxRef.current = quantized;
-    frameEl.style.setProperty("--sunflower-head-dx", quantized);
+  const paintCanvas = useCallback((sim: SunflowerSimState) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(CANVAS_WIDTH * dpr);
+    const targetH = Math.round(CANVAS_HEIGHT * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    let ctx = ctxRef.current;
+    if (!ctx || ctx.canvas !== canvas) {
+      ctx = canvas.getContext("2d");
+      ctxRef.current = ctx;
+    }
+    if (!ctx) return;
+    renderSunflowerFrame(ctx, sim, dpr);
+    const transform = headTransform(sim.head);
+    if (thumbRef.current && lastTransformRef.current !== transform) {
+      thumbRef.current.style.transform = transform;
+      lastTransformRef.current = transform;
+    }
   }, []);
 
-  const paintCanvas = useCallback(
-    (sim: SunflowerSimState) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.round(CANVAS_WIDTH * dpr);
-      const targetH = Math.round(CANVAS_HEIGHT * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-      let ctx = ctxRef.current;
-      if (!ctx || ctx.canvas !== canvas) {
-        ctx = canvas.getContext("2d");
-        ctxRef.current = ctx;
-      }
-      if (!ctx) return;
-      renderSunflowerFrame(ctx, sim, dpr);
-      syncHeadOffset(sim);
-    },
-    [syncHeadOffset],
-  );
-
   const paintSettledValue = useCallback(
-    (nextValue: number, hoverHead = hoverHeadRef.current) => {
+    (nextValue: number) => {
       const sim = simRef.current;
       if (!sim) return;
-      sim.targetValue = nextValue;
-      sim.displayValue = nextValue;
-      sim.valueVelocity = 0;
       stepSimState(sim, 0, {
         targetValue: nextValue,
         dragging: false,
-        hoverHead,
-        pointerCanvas: pointerCanvasRef.current,
+        hoverHead: false,
+        pointerCanvas: null,
         reducedMotion: true,
       });
       paintCanvas(sim);
@@ -232,156 +245,101 @@ export function SunflowerFader({
     [paintCanvas],
   );
 
+  const finishWheel = useCallback(() => {
+    if (wheelCommitTimerRef.current !== null) window.clearTimeout(wheelCommitTimerRef.current);
+    wheelCommitTimerRef.current = null;
+    wheelAccumRef.current = 0;
+    const pending = pendingWheelValueRef.current;
+    pendingWheelValueRef.current = null;
+    if (pending !== null && controller.getValue() === pending) {
+      onValueCommitRef.current?.(pending, { reason: "imperative", source: "mouse", thumb: 0 });
+    }
+  }, [controller]);
+
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (MODIFIER_KEYS.has(event.key)) return;
+      finishWheel();
       lastModalityRef.current = "keyboard";
     };
     const onWindowPointerDown = () => {
+      finishWheel();
       lastModalityRef.current = "pointer";
     };
     const onWindowPointerMove = (event: globalThis.PointerEvent) => {
-      if (!controlRef.current?.hasAttribute("data-dragging")) return;
-      if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) {
+      const gesture = gestureRef.current;
+      if (
+        !gesture ||
+        event.pointerId !== gesture.pointerId ||
+        !controlRef.current?.hasAttribute("data-dragging")
+      )
         return;
+      const dx = event.clientX - gesture.origin.x;
+      const dy = event.clientY - gesture.origin.y;
+      const threshold = gesture.thumb ? 0 : DRAG_ACTIVATION_PX;
+      if (dx * dx + dy * dy > threshold * threshold) {
+        gesture.moved = true;
       }
-      const origin = pressOriginClientRef.current;
-      if (origin && !hasDraggedRef.current) {
-        const dx = event.clientX - origin.x;
-        const dy = event.clientY - origin.y;
-        if (dx * dx + dy * dy >= DRAG_ACTIVATION_PX * DRAG_ACTIVATION_PX) {
-          hasDraggedRef.current = true;
+      const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      canvasRectRef.current = rect;
+      pointerCanvasRef.current = toCanvasPoint(event, rect);
+
+      // Subtract the grab offset before clamping. The SDK clamps the pointer to the track first.
+      const thumb = gesture.thumb;
+      if (thumb) {
+        const track = trackRectRef.current ?? trackRef.current?.getBoundingClientRect();
+        if (!track || track.height <= 0) return;
+        trackRectRef.current = track;
+        const expected = computeVerticalSliderValue(
+          track.top,
+          track.height,
+          event.clientY,
+          (gesture.grabOffset.y * track.height) / TRACK_HEIGHT,
+        );
+        if (expected === thumb.last) return;
+        correctingDragRef.current = true;
+        try {
+          if (controller.setValue(expected, { reason: "drag", event })) thumb.last = expected;
+        } finally {
+          correctingDragRef.current = false;
         }
       }
-      // Apply grab offset before clamping to track bounds so off-center thumb drags can always reach 0% and 100%.
-      if (thumbGrabOffsetYRef.current !== null) {
-        let trackRect = trackRectRef.current;
-        if (!trackRect) {
-          const trackEl = trackRef.current;
-          if (trackEl) {
-            trackRect = trackEl.getBoundingClientRect();
-            trackRectRef.current = trackRect;
-          }
-        }
-        if (trackRect && trackRect.height > 0) {
-          const expected = computeVerticalSliderValue(
-            trackRect.top,
-            trackRect.height,
-            event.clientY,
-            thumbGrabOffsetYRef.current,
-          );
-          if (expected !== lastThumbDragValueRef.current) {
-            correctingDragRef.current = true;
-            const accepted = controller.setValue(expected, { reason: "drag", event });
-            correctingDragRef.current = false;
-            if (accepted) {
-              lastThumbDragValueRef.current = expected;
-              thumbDragChangedRef.current = true;
-            }
-          }
-        }
-      }
-      let rect = canvasRectRef.current;
-      if (!rect) {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        rect = canvas.getBoundingClientRect();
-        canvasRectRef.current = rect;
-      }
-      if (rect.width <= 0 || rect.height <= 0) return;
-      pointerCanvasRef.current = {
-        x: ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH,
-        y: ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT,
-      };
     };
     const clearCachedRect = () => {
       canvasRectRef.current = null;
       trackRectRef.current = null;
     };
-    const resetDragRefs = (preserveCommitSession = false) => {
-      canvasRectRef.current = null;
-      trackRectRef.current = null;
-      pressOriginClientRef.current = null;
-      activePointerIdRef.current = null;
-      hasDraggedRef.current = false;
-      thumbGrabOffsetYRef.current = null;
-      thumbDragStartValueRef.current = null;
-      lastThumbDragValueRef.current = null;
-      thumbDragChangedRef.current = false;
-      if (!preserveCommitSession) {
-        thumbCommitSessionRef.current = null;
-      }
-    };
     const onWindowPointerEnd = (event: globalThis.PointerEvent) => {
-      if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) {
-        return;
-      }
-      const commitSession = thumbCommitSessionRef.current;
-      const pendingCommit =
-        event.type === "pointerup" &&
-        commitSession &&
-        !commitSession.committed &&
-        thumbDragChangedRef.current &&
-        thumbDragStartValueRef.current !== null &&
-        lastThumbDragValueRef.current !== null &&
-        lastThumbDragValueRef.current !== thumbDragStartValueRef.current
-          ? {
-              session: commitSession,
-              value: lastThumbDragValueRef.current,
-              source:
-                event.pointerType === "touch"
-                  ? ("touch" as const)
-                  : event.pointerType === "pen"
-                    ? ("pen" as const)
-                    : ("mouse" as const),
-            }
-          : null;
-      resetDragRefs(pendingCommit !== null);
-      if (pendingCommit) {
+      const gesture = gestureRef.current;
+      if (!gesture || event.pointerId !== gesture.pointerId) return;
+      const thumb = gesture.thumb;
+      const canceled = event.type === "pointercancel";
+      if (thumb && !canceled && thumb.last !== thumb.start) {
         queueMicrotask(() => {
-          if (thumbCommitSessionRef.current === pendingCommit.session) {
-            thumbCommitSessionRef.current = null;
-          }
-          if (!pendingCommit.session.committed) {
-            onValueCommitRef.current?.(pendingCommit.value, {
+          if (!thumb.committed) {
+            onValueCommitRef.current?.(thumb.last, {
               reason: "drag",
-              source: pendingCommit.source,
+              source: gesture.source,
+              event,
               thumb: 0,
             });
           }
         });
       }
-      if (event.pointerType === "touch") {
-        pointerCanvasRef.current = null;
-        if (hoverHeadRef.current) {
-          hoverHeadRef.current = false;
-          setHoveringHead(false);
-        }
-        return;
-      }
-      const frameEl = frameRef.current;
-      if (!frameEl) return;
-      const rect = frameEl.getBoundingClientRect();
-      const inside =
-        event.clientX >= rect.left &&
-        event.clientX <= rect.right &&
-        event.clientY >= rect.top &&
-        event.clientY <= rect.bottom;
-      if (!inside) {
-        pointerCanvasRef.current = null;
-        if (hoverHeadRef.current) {
-          hoverHeadRef.current = false;
-          setHoveringHead(false);
-        }
-      }
+      gestureRef.current = null;
+      const rect = canvasRectRef.current;
+      clearCachedRect();
+      pointerCanvasRef.current =
+        !canceled && event.pointerType !== "touch" && rect && rect.width > 0 && rect.height > 0
+          ? toCanvasPoint(event, rect)
+          : null;
     };
     const onWindowBlur = () => {
-      resetDragRefs();
+      finishWheel();
+      clearCachedRect();
+      gestureRef.current = null;
       pointerCanvasRef.current = null;
-      if (hoverHeadRef.current) {
-        hoverHeadRef.current = false;
-        setHoveringHead(false);
-      }
     };
     window.addEventListener("keydown", onWindowKeyDown, true);
     window.addEventListener("pointerdown", onWindowPointerDown, true);
@@ -401,17 +359,15 @@ export function SunflowerFader({
       window.removeEventListener("resize", clearCachedRect);
       window.removeEventListener("scroll", clearCachedRect, true);
     };
-  }, [controller]);
+  }, [controller, finishWheel]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    reducedMotionRef.current = mq.matches;
     setReducedMotion(mq.matches);
     const onChange = (event: MediaQueryListEvent) => {
-      reducedMotionRef.current = event.matches;
       setReducedMotion(event.matches);
     };
     mq.addEventListener("change", onChange);
@@ -430,63 +386,78 @@ export function SunflowerFader({
 
   useEffect(() => {
     const sim = simRef.current;
-    if (!sim) return;
-
-    if (!animateLoop) {
-      paintSettledValue(targetValueRef.current);
-      return;
-    }
+    if (!sim || !animateLoop) return;
 
     paintCanvas(sim);
-
     let rafId = 0;
     let lastTime = performance.now();
+    let activeUntil = 0;
+    let nextAmbientFrame = lastTime;
+    const ambientInterval = 1000 / 30;
 
     const tick = (now: number) => {
-      const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.05);
-      lastTime = now;
-      const dragging =
-        (controlRef.current?.hasAttribute("data-dragging") ?? false) && hasDraggedRef.current;
-
-      stepSimState(sim, dt, {
-        targetValue: targetValueRef.current,
-        dragging,
-        hoverHead: hoverHeadRef.current,
-        pointerCanvas: pointerCanvasRef.current,
-        reducedMotion: reducedMotionRef.current,
-      });
-      paintCanvas(sim);
-
       rafId = window.requestAnimationFrame(tick);
+      const gesture = gestureRef.current;
+      const dragging = gesture?.moved === true;
+      const pointerCanvas = pointerCanvasRef.current;
+      const hoverHead =
+        !dragging && !!pointerCanvas && isPointOnHead(pointerCanvas.x, pointerCanvas.y, sim.head);
+      // A flower caught mid-glide should stay in the hand until the first movement.
+      const targetValue = gesture?.thumb && !dragging ? sim.displayValue : targetValueRef.current;
+      if (
+        dragging !== sim.dragging ||
+        targetValue !== sim.targetValue ||
+        (!dragging && targetValue !== sim.displayValue) ||
+        hoverHead !== sim.hoverHead ||
+        ((dragging || hoverHead) && pointerCanvas !== sim.pointerCanvas)
+      ) {
+        activeUntil = now + 550;
+      }
+
+      if (now > activeUntil && !sim.insect.active) {
+        if (now < nextAmbientFrame - 1) return;
+        nextAmbientFrame = Math.max(
+          nextAmbientFrame + ambientInterval,
+          now + ambientInterval * 0.5,
+        );
+      } else {
+        nextAmbientFrame = now + ambientInterval;
+      }
+
+      stepSimState(sim, (now - lastTime) / 1000, {
+        targetValue,
+        dragging,
+        grabOffset: gesture?.grabOffset,
+        hoverHead,
+        pointerCanvas,
+        reducedMotion: false,
+      });
+      lastTime = now;
+      paintCanvas(sim);
     };
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [animateLoop, paintCanvas, paintSettledValue]);
+  }, [animateLoop, paintCanvas]);
 
   useEffect(() => {
-    if (!animateLoop) {
-      paintSettledValue(controlledValue ?? targetValueRef.current, hoveringHead);
-    }
-  }, [controlledValue, hoveringHead, animateLoop, paintSettledValue]);
+    if (visible && reducedMotion) paintSettledValue(controlledValue ?? targetValueRef.current);
+  }, [controlledValue, visible, reducedMotion, paintSettledValue]);
 
   useEffect(() => {
-    if (!disabled) return;
+    if (visible && !disabled && !readOnly) return;
+    gestureRef.current = null;
     pointerCanvasRef.current = null;
-    if (hoverHeadRef.current) {
-      hoverHeadRef.current = false;
-      setHoveringHead(false);
-    }
-  }, [disabled]);
+  }, [visible, disabled, readOnly]);
 
   // Release canvas GPU surfaces on unmount so mobile WebKit doesn't retain detached buffers.
   useEffect(() => {
+    const canvas = canvasRef.current;
     return () => {
       if (wheelCommitTimerRef.current !== null) {
         window.clearTimeout(wheelCommitTimerRef.current);
         wheelCommitTimerRef.current = null;
       }
-      const canvas = canvasRef.current;
       if (canvas) {
         canvas.width = 0;
         canvas.height = 0;
@@ -508,6 +479,9 @@ export function SunflowerFader({
       if (event.ctrlKey || event.metaKey) return;
       if (Math.abs(event.deltaY) < 0.01 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
       event.preventDefault();
+      if (gestureRef.current) return;
+      if (wheelCommitTimerRef.current !== null) window.clearTimeout(wheelCommitTimerRef.current);
+      wheelCommitTimerRef.current = window.setTimeout(finishWheel, WHEEL_COMMIT_DELAY_MS);
 
       const raw =
         event.deltaMode === 1
@@ -527,33 +501,16 @@ export function SunflowerFader({
         wheelAccumRef.current = 0;
         return;
       }
-      const accepted = controller.setValue(next, { event });
-      if (accepted) {
-        if (wheelCommitTimerRef.current !== null) {
-          window.clearTimeout(wheelCommitTimerRef.current);
-        }
-        wheelCommitTimerRef.current = window.setTimeout(() => {
-          wheelCommitTimerRef.current = null;
-          onValueCommitRef.current?.(next, {
-            reason: "imperative",
-            source: "mouse",
-            thumb: 0,
-          });
-        }, WHEEL_COMMIT_DELAY_MS);
-      }
+      if (controller.setValue(next, { event })) pendingWheelValueRef.current = next;
     };
 
     frameEl.addEventListener("wheel", handleWheel, { passive: false });
     return () => frameEl.removeEventListener("wheel", handleWheel);
-  }, [controller, disabled, readOnly]);
+  }, [controller, disabled, readOnly, finishWheel]);
 
   const handleValueChange = useCallback(
     (next: number, details: SliderValueChangeDetails) => {
-      if (
-        !correctingDragRef.current &&
-        details.reason === "drag" &&
-        thumbGrabOffsetYRef.current !== null
-      ) {
+      if (!correctingDragRef.current && details.reason === "drag" && gestureRef.current?.thumb) {
         details.cancel();
         return;
       }
@@ -562,7 +519,7 @@ export function SunflowerFader({
         return;
       }
       targetValueRef.current = next;
-      if (!animateLoopRef.current) {
+      if (staticFrameRef.current) {
         paintSettledValue(next);
       }
     },
@@ -571,49 +528,36 @@ export function SunflowerFader({
 
   const handleValueCommit = useCallback(
     (committedValue: number, details: SliderValueCommitDetails) => {
-      if (thumbCommitSessionRef.current) {
-        thumbCommitSessionRef.current.committed = true;
+      const gesture = gestureRef.current;
+      if (gesture && (details.reason === "track-press" || details.reason === "drag")) {
+        // The SDK can report controller-corrected drags as virtual track presses.
+        if (gesture.thumb) {
+          gesture.thumb.committed = true;
+          onValueCommit?.(committedValue, { ...details, reason: "drag", source: gesture.source });
+        } else {
+          onValueCommit?.(committedValue, { ...details, source: gesture.source });
+        }
+        return;
       }
       onValueCommit?.(committedValue, details);
     },
     [onValueCommit],
   );
 
-  const handlePointerMove = useCallback(
-    (event: PointerEvent<HTMLDivElement>) => {
-      if (event.pointerType === "touch") return;
-      if (disabled || controlRef.current?.hasAttribute("data-disabled")) return;
-      if (controlRef.current?.hasAttribute("data-dragging")) return;
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch" || disabled || readOnly || gestureRef.current) return;
+    const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    canvasRectRef.current = rect;
+    pointerCanvasRef.current = toCanvasPoint(event.nativeEvent, rect);
+  };
 
-      const canvas = canvasRef.current;
-      const sim = simRef.current;
-      if (!canvas || !sim) return;
-
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-
-      const canvasX = ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH;
-      const canvasY = ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT;
-      pointerCanvasRef.current = { x: canvasX, y: canvasY };
-
-      const onHead = isPointOnHead(canvasX, canvasY, sim.head, 10);
-      if (onHead !== hoverHeadRef.current) {
-        hoverHeadRef.current = onHead;
-        setHoveringHead(onHead);
-      }
-    },
-    [disabled],
-  );
-
-  const handlePointerLeave = useCallback(() => {
-    if (!controlRef.current?.hasAttribute("data-dragging")) {
+  const handlePointerLeave = () => {
+    if (!gestureRef.current) {
       pointerCanvasRef.current = null;
+      canvasRectRef.current = null;
     }
-    if (hoverHeadRef.current) {
-      hoverHeadRef.current = false;
-      setHoveringHead(false);
-    }
-  }, []);
+  };
 
   const handleScaleTickClick = useCallback(
     (tickValue: number, event: MouseEvent<HTMLButtonElement>) => {
@@ -669,10 +613,7 @@ export function SunflowerFader({
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
         className="relative"
-        style={{
-          ...CARD_FRAME_STYLE,
-          ["--sunflower-head-dx" as string]: initialHeadDx,
-        }}
+        style={CARD_FRAME_STYLE}
       >
         <div
           aria-hidden="true"
@@ -727,50 +668,39 @@ export function SunflowerFader({
           ref={controlRef}
           data-focus-keyboard={keyboardFocus ? "" : undefined}
           onPointerDown={(event) => {
-            if (event.pointerType === "mouse" && event.button !== 0) return;
-            if (activePointerIdRef.current !== null) return;
+            if (
+              event.button !== 0 ||
+              !event.isPrimary ||
+              gestureRef.current ||
+              disabled ||
+              readOnly ||
+              event.currentTarget.hasAttribute("data-disabled")
+            )
+              return;
             lastModalityRef.current = "pointer";
             setKeyboardFocus(false);
-            activePointerIdRef.current = event.pointerId;
-            pressOriginClientRef.current = { x: event.clientX, y: event.clientY };
-            hasDraggedRef.current = false;
 
-            const trackRect = trackRef.current?.getBoundingClientRect() ?? null;
-            trackRectRef.current = trackRect;
-            const hitThumb =
-              event.target instanceof Element &&
-              event.target.closest('[data-slot="slider-thumb"]') !== null;
-            if (
-              hitThumb &&
-              trackRect &&
-              trackRect.height > 0 &&
-              !disabled &&
-              !readOnly &&
-              !controlRef.current?.hasAttribute("data-disabled")
-            ) {
-              const startValue = controller.getValue();
-              const thumbCenterY = trackRect.bottom - (startValue / 100) * trackRect.height;
-              thumbGrabOffsetYRef.current = event.clientY - thumbCenterY;
-              thumbDragStartValueRef.current = startValue;
-              lastThumbDragValueRef.current = startValue;
-              thumbDragChangedRef.current = false;
-              thumbCommitSessionRef.current = { committed: false };
-            } else {
-              thumbGrabOffsetYRef.current = null;
-              thumbDragStartValueRef.current = null;
-              lastThumbDragValueRef.current = null;
-              thumbDragChangedRef.current = false;
-              thumbCommitSessionRef.current = null;
-            }
-
-            const canvas = canvasRef.current;
-            if (!canvas) return;
-            const rect = canvas.getBoundingClientRect();
+            const rect = canvasRef.current?.getBoundingClientRect();
+            const sim = simRef.current;
+            if (!rect || rect.width <= 0 || rect.height <= 0 || !sim) return;
             canvasRectRef.current = rect;
-            if (rect.width <= 0 || rect.height <= 0) return;
-            pointerCanvasRef.current = {
-              x: ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH,
-              y: ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT,
+            trackRectRef.current = trackRef.current?.getBoundingClientRect() ?? null;
+            const point = toCanvasPoint(event.nativeEvent, rect);
+            const hitThumb = thumbRef.current?.contains(event.target as Node);
+            const start = controller.getValue();
+            pointerCanvasRef.current = point;
+            gestureRef.current = {
+              pointerId: event.pointerId,
+              source:
+                event.pointerType === "touch" || event.pointerType === "pen"
+                  ? event.pointerType
+                  : "mouse",
+              origin: { x: event.clientX, y: event.clientY },
+              grabOffset: hitThumb
+                ? { x: point.x - sim.head.center.x, y: point.y - sim.head.center.y }
+                : { x: 0, y: 0 },
+              moved: false,
+              thumb: hitThumb ? { start, last: start, committed: false } : null,
             };
           }}
           onFocus={() => {
@@ -791,15 +721,22 @@ export function SunflowerFader({
             "absolute inset-0 block h-full w-full rounded-[18px] p-0 touch-none [-webkit-tap-highlight-color:transparent]",
             "data-[focus-keyboard]:outline-2 data-[focus-keyboard]:outline-offset-4 data-[focus-keyboard]:outline-muted",
             "data-dragging:cursor-grabbing data-disabled:cursor-not-allowed",
-            hoveringHead ? "cursor-grab" : "cursor-pointer",
+            readOnly ? "cursor-default" : "cursor-pointer",
           )}
         >
           <div className="absolute inset-x-0" style={SLIDER_TRACK_BOUNDS_STYLE}>
             <SliderTrack ref={trackRef} className="h-full w-full rounded-none bg-transparent">
+              <SliderIndicator
+                aria-hidden="true"
+                className="pointer-events-none absolute z-10 w-5 -translate-x-9 bg-transparent before:absolute before:inset-x-0 before:top-0 before:h-0.5 before:-translate-y-1/2 before:rounded-full before:bg-[#995914] dark:before:bg-[#eeb357]"
+              />
               <SliderThumb
+                ref={thumbRef}
                 aria-label={label}
+                style={{ transform: initialTransform }}
                 className={cn(
-                  "ml-[var(--sunflower-head-dx,0%)] size-[78px] rounded-full border-0 bg-transparent [cursor:inherit]",
+                  "h-full w-full rounded-[50%] border-0 bg-transparent",
+                  readOnly ? "cursor-default" : "cursor-grab",
                   "data-dragging:cursor-grabbing data-disabled:cursor-not-allowed",
                   "has-[:focus-visible]:outline-none",
                 )}

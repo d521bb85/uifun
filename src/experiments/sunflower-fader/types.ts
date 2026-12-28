@@ -7,6 +7,7 @@ export const CANVAS_WIDTH = 320;
 export const CANVAS_HEIGHT = 600;
 export const HEAD_CARD_Y_MIN = 416;
 export const HEAD_CARD_Y_MAX = 98;
+export const TRACK_HEIGHT = HEAD_CARD_Y_MIN - HEAD_CARD_Y_MAX;
 
 export interface Point2D {
   x: number;
@@ -70,6 +71,7 @@ export interface HeadPose {
   petalCurl: number;
   petalDroop: number;
   petalLength: number;
+  petalFlex: number;
   vitality: number;
 }
 
@@ -189,5 +191,6 @@ export interface SimStepInput {
   dragging: boolean;
   hoverHead: boolean;
   pointerCanvas: Point2D | null;
+  grabOffset?: Point2D;
   reducedMotion: boolean;
 }

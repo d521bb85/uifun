@@ -9,9 +9,12 @@ import {
   CARD_HEIGHT,
   CARD_RADIUS,
   CARD_WIDTH,
+  type PhasedProgress,
+  type SunflowerPalette,
   type SunflowerSimState,
 } from "./types";
 
+let lastPalette: { phases: PhasedProgress; colors: SunflowerPalette } | null = null;
 let cachedCardPath: Path2D | null = null;
 let cachedBottomGuardPath: Path2D | null = null;
 let cachedCardShadow: { canvas: HTMLCanvasElement; dpr: number } | null = null;
@@ -110,7 +113,10 @@ export function renderSunflowerFrame(
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
 
-  const palette = getPalette(state.phases);
+  if (lastPalette?.phases !== state.phases) {
+    lastPalette = { phases: state.phases, colors: getPalette(state.phases) };
+  }
+  const palette = lastPalette.colors;
   const cardPath = getCardPath();
   const bottomGuardPath = getBottomGuardPath();
   const { cardFinishOverlay } = getPaperTextures();

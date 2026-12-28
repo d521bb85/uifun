@@ -759,6 +759,39 @@ function drawStem(
   ctx.restore();
 }
 
+const LEAF_SAMPLES = 18;
+
+// Each blade keeps its own serrations as it unfurls. Only the blend, bow and dimensions change.
+function makeLeafProfile(id: number) {
+  return Array.from({ length: LEAF_SAMPLES + 1 }, (_, i) => {
+    const s = i / LEAF_SAMPLES;
+    const envelope = Math.sin(s * Math.PI);
+    const tipMask = envelope ** 1.15;
+    const lobePhase = clamp01(s / 0.32);
+    const heartLobe = Math.sin(Math.min(1, s / 0.34) * Math.PI * 0.5) ** 0.7;
+    const taper = (1 - smoothstep(0.3, 1, s)) ** 0.86;
+    const broad = heartLobe * (0.28 + 0.76 * taper) * Math.sin(s ** 0.52 * Math.PI);
+    const wilted = Math.sin(s ** 0.82 * Math.PI) * (0.58 + 0.22 * Math.sin(s * 9 + id * 1.9));
+    const tooth =
+      0.048 * Math.sin(s * Math.PI * 11 + id * 0.7) + 0.018 * Math.sin(s * Math.PI * 21);
+    return {
+      s,
+      arch: envelope * (0.45 + 0.55 * s),
+      wave: envelope * Math.sin(s * 9.5 + id * 1.4) * 2,
+      lobe: Math.sin(lobePhase * Math.PI) * (1 - lobePhase) ** 0.72 * 0.25,
+      open: broad * 1.08 * 0.58 + tooth * tipMask,
+      closed: wilted * 0.58 + 0.1 * Math.sin(s * 13 + id * 2.1) * tipMask,
+      upper: tipMask * (0.65 + 0.35 * Math.sin(s * 11 + id)) * 1.1,
+      lower: tipMask * (0.65 + 0.35 * Math.cos(s * 10 + id * 1.7)) * 1.1,
+      minHalf: 0.55 * tipMask + 0.25,
+    };
+  });
+}
+
+const leafProfiles = new WeakMap<LeafPose, ReturnType<typeof makeLeafProfile>>();
+const leafOutline: Point2D[] = [];
+const leafMidrib: Point2D[] = [];
+
 function buildLeafSilhouettePoints(leaf: LeafPose): {
   outline: Point2D[];
   midrib: Point2D[];
@@ -780,87 +813,36 @@ function buildLeafSilhouettePoints(leaf: LeafPose): {
   const archBow = (absTwist * 0.14 + leaf.droop * 0.1) * L * -upperSide;
   const cordate = 1 - curl;
 
-  const samples = 18;
-  const upperPts: Point2D[] = [];
-  const lowerPts: Point2D[] = [];
-  const midrib: Point2D[] = [];
-
-  for (let i = 0; i <= samples; i++) {
-    const s = i / samples;
-    const tipEnv = Math.sin(s * Math.PI);
-    const curlWave = curl * tipEnv * Math.sin(s * 9.5 + leaf.id * 1.4) * 2.0;
-    const midY = Math.sin(s * Math.PI) * archBow * (0.45 + 0.55 * s) + curlWave;
-    midrib.push({ x: s * L, y: midY });
+  let profile = leafProfiles.get(leaf);
+  if (!profile) {
+    profile = makeLeafProfile(leaf.id);
+    leafProfiles.set(leaf, profile);
   }
+  const outline = leafOutline;
+  const midrib = leafMidrib;
+  ensurePointPool(outline, LEAF_SAMPLES * 2);
+  ensurePointPool(midrib, LEAF_SAMPLES + 1);
+  for (let i = 0; i <= LEAF_SAMPLES; i++) {
+    const f = profile[i];
+    const mid = midrib[i];
+    const upper = outline[i];
+    if (!f || !mid || !upper) continue;
+    mid.x = f.s * L;
+    mid.y = f.arch * archBow + f.wave * curl;
 
-  for (let i = 0; i <= samples; i++) {
-    const s = i / samples;
-    const midY = midrib[i]?.y ?? 0;
-
-    if (i === 0) {
-      upperPts.push({ x: 0, y: midY });
-      lowerPts.push({ x: 0, y: midY });
+    if (i === 0 || i === LEAF_SAMPLES) {
+      if (i === LEAF_SAMPLES) mid.y += curl * sideSign * lerp(4.8, 0.8, turgor);
+      upper.x = mid.x;
+      upper.y = mid.y;
       continue;
     }
-    if (i === samples) {
-      upperPts.push({ x: L, y: midY });
-      lowerPts.push({ x: L, y: midY });
-      continue;
-    }
-
-    const lobePhase = clamp01(s / 0.32);
-    const lobeBack = Math.sin(lobePhase * Math.PI) * (1 - lobePhase) ** 0.72 * 0.25 * L * cordate;
-    const xBase = s * L - lobeBack;
-
-    const heartLobe = Math.sin(Math.min(1, s / 0.34) * Math.PI * 0.5) ** 0.7;
-    const tipTaper = (1 - smoothstep(0.3, 1.0, s)) ** 0.86;
-    const broadEnv = heartLobe * (0.28 + 0.76 * tipTaper) * Math.sin(s ** 0.52 * Math.PI);
-    const wiltedEnv =
-      Math.sin(s ** 0.82 * Math.PI) * (0.58 + 0.22 * Math.sin(s * 9 + leaf.id * 1.9));
-    const baseHalf = lerp(broadEnv * 1.08, wiltedEnv, curl) * W * 0.58;
-
-    const tipMask = Math.sin(s * Math.PI) ** 1.15;
-    const lushTooth =
-      (0.048 * Math.sin(s * Math.PI * 11 + leaf.id * 0.7) + 0.018 * Math.sin(s * Math.PI * 21)) *
-      cordate;
-    const wiltedPinch = 0.1 * curl * Math.sin(s * 13 + leaf.id * 2.1);
-    const serration = (lushTooth + wiltedPinch) * W * tipMask;
-
-    const crinkleU = curl * tipMask * (0.65 + 0.35 * Math.sin(s * 11 + leaf.id)) * 1.1;
-    const crinkleD = curl * tipMask * (0.65 + 0.35 * Math.cos(s * 10 + leaf.id * 1.7)) * 1.1;
-
-    const minHalf = 0.55 * tipMask + 0.25;
-    const halfU = Math.max(minHalf, (baseHalf + serration) * topScale + crinkleU);
-    const halfD = Math.max(minHalf, (baseHalf + serration) * botScale + crinkleD);
-
-    upperPts.push({
-      x: xBase,
-      y: midY + upperSide * halfU,
-    });
-    lowerPts.push({
-      x: xBase,
-      y: midY - upperSide * halfD,
-    });
-  }
-
-  const lastUpper = upperPts[samples];
-  const lastMid = midrib[samples];
-  if (lastUpper && lastMid) {
-    const tipCurlY = curl * sideSign * lerp(4.8, 0.8, turgor);
-    lastUpper.y += tipCurlY;
-    lastMid.y += tipCurlY;
-    const lastLower = lowerPts[samples];
-    if (lastLower) lastLower.y += tipCurlY;
-  }
-
-  const outline: Point2D[] = [];
-  for (let i = 0; i <= samples; i++) {
-    const p = upperPts[i];
-    if (p) outline.push(p);
-  }
-  for (let i = samples - 1; i >= 1; i--) {
-    const p = lowerPts[i];
-    if (p) outline.push(p);
+    const lower = outline[LEAF_SAMPLES * 2 - i];
+    if (!lower) continue;
+    const half = lerp(f.open, f.closed, curl) * W;
+    upper.x = mid.x - f.lobe * L * cordate;
+    lower.x = upper.x;
+    upper.y = mid.y + upperSide * Math.max(f.minHalf, half * topScale + curl * f.upper);
+    lower.y = mid.y - upperSide * Math.max(f.minHalf, half * botScale + curl * f.lower);
   }
 
   return { outline, midrib, upperSide, topScale, botScale };
@@ -902,7 +884,6 @@ interface LeafSpriteEntry {
   turgor: number;
   twist: number;
   vitality: number;
-  colorMix: number;
   baked: boolean;
 }
 
@@ -930,6 +911,8 @@ function getLeafSpriteEntry(state: SunflowerSimState, leafId: number): LeafSprit
   let entry = map.get(leafId);
   if (!entry) {
     const canvas = document.createElement("canvas");
+    canvas.width = 0;
+    canvas.height = 0;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
     entry = {
@@ -949,7 +932,6 @@ function getLeafSpriteEntry(state: SunflowerSimState, leafId: number): LeafSprit
       turgor: 0,
       twist: 0,
       vitality: 0,
-      colorMix: 0,
       baked: false,
     };
     map.set(leafId, entry);
@@ -1227,13 +1209,19 @@ function getLeafDirtyScore(
   dpr: number,
   fastScrub: boolean,
 ): number {
-  if (!entry.baked || entry.dpr !== dpr) return 1000;
-  const lenTol = fastScrub ? 1.8 : 0.6;
-  const widTol = fastScrub ? 1.8 : 0.6;
+  // Discontinuous jumps must never stretch a thin, wilted texture over a fully open leaf.
+  if (
+    !entry.baked ||
+    entry.dpr !== dpr ||
+    Math.abs(leaf.curl - entry.curl) > 0.2 ||
+    Math.abs(vitality - entry.vitality) > 0.2
+  )
+    return Number.POSITIVE_INFINITY;
+  const sizeTol = fastScrub ? 4 : 0.6;
   const valTol = fastScrub ? 0.045 : 0.016;
   const score = Math.max(
-    Math.abs(leaf.length - entry.length) / lenTol,
-    Math.abs(leaf.width - entry.width) / widTol,
+    Math.abs(leaf.length - entry.length) / sizeTol,
+    Math.abs(leaf.width - entry.width) / sizeTol,
     Math.abs(leaf.curl - entry.curl) / valTol,
     Math.abs(leaf.turgor - entry.turgor) / valTol,
     Math.abs(vitality - entry.vitality) / valTol,
@@ -1298,7 +1286,6 @@ function bakeLeafSprite(
   entry.turgor = leaf.turgor;
   entry.twist = leaf.twist;
   entry.vitality = vitality;
-  entry.colorMix = leaf.colorMix;
   entry.baked = true;
 }
 
@@ -1310,7 +1297,8 @@ function refreshLeafSprites(
 ): void {
   const { leaves } = state;
   const fastScrub = state.dragging || Math.abs(state.valueVelocity) > 2;
-  const maxBakes = fastScrub ? 4 : leaves.length;
+  // Length and width track the gesture through the sprite transform between texture refreshes.
+  const maxBakes = fastScrub ? 2 : leaves.length;
 
   // Always bake any unbaked leaves immediately; budget incremental updates during rapid scrubbing
   const dirty: { leaf: LeafPose; entry: LeafSpriteEntry; score: number }[] = [];
@@ -1334,7 +1322,7 @@ function refreshLeafSprites(
   for (let i = 0; i < dirty.length; i++) {
     const item = dirty[i];
     if (!item) continue;
-    if (bakesDone >= maxBakes && item.entry.baked) break;
+    if (bakesDone >= maxBakes && Number.isFinite(item.score)) break;
     bakeLeafSprite(item.entry, item.leaf, palette, vitality, dpr);
     bakesDone++;
   }
@@ -1868,6 +1856,7 @@ function drawPetalRing(
   specs: readonly PetalSpec[],
   atlas: HTMLCanvasElement,
   petalT: number,
+  wind: number,
   dpr: number,
 ): void {
   let rowA: number;
@@ -1911,26 +1900,22 @@ function drawPetalRing(
     const frontRimMask = clamp01(-sa) * pitchDroopMask;
     const outFrac = lerp(1.0, lerp(0.78, 0.44, frontRimMask), head.petalDroop);
     const tipOut = baseR + len * outFrac;
-    const midOut = baseR + len * 0.48 * outFrac;
 
     const droopLift = lerp(0.74, 0.62, frontRimMask);
     const baseZ = spec.ring === 0 ? -0.4 : 0.4;
-    const midZ =
-      baseZ +
-      len * head.petalDroop * droopLift * 0.46 -
-      (1 - head.petalDroop) * (spec.ring === 0 ? 1.4 : 0.4);
+    const flex = head.petalFlex * len * (1 + spec.curlBias);
     const tipZ =
-      baseZ + len * (head.petalDroop * droopLift + head.petalCurl * 0.1 * (1 + spec.curlBias));
-    const curlSide = spec.curlBias * head.petalCurl * 4.8;
+      baseZ +
+      len * (head.petalDroop * droopLift + head.petalCurl * 0.1 * (1 + spec.curlBias)) +
+      flex * 0.68;
+    const flutter = wind * px * len * (0.035 + spec.bendBias * 0.08);
+    const curlSide = spec.curlBias * head.petalCurl * 4.8 + flutter;
+    const tipY = sa * tipOut + py * curlSide + flex * (0.68 + spec.bendBias);
 
     const bmx = projX(proj, ca * baseR, sa * baseR, baseZ);
     const bmy = projY(proj, ca * baseR, sa * baseR, baseZ);
-    const mcx = projX(proj, ca * midOut, sa * midOut, midZ);
-    const mcy = projY(proj, ca * midOut, sa * midOut, midZ);
-    const msx = projX(proj, ca * midOut + px * halfW, sa * midOut + py * halfW, midZ);
-    const msy = projY(proj, ca * midOut + px * halfW, sa * midOut + py * halfW, midZ);
-    const tpx = projX(proj, ca * tipOut + px * curlSide, sa * tipOut + py * curlSide, tipZ);
-    const tpy = projY(proj, ca * tipOut + px * curlSide, sa * tipOut + py * curlSide, tipZ);
+    const tpx = projX(proj, ca * tipOut + px * curlSide, tipY, tipZ);
+    const tpy = projY(proj, ca * tipOut + px * curlSide, tipY, tipZ);
 
     const dx = tpx - bmx;
     const dy = tpy - bmy;
@@ -1939,13 +1924,9 @@ function drawPetalRing(
 
     const axisX = dx / projLen;
     const axisY = dy / projLen;
-    const sideDx = msx - mcx;
-    const sideDy = msy - mcy;
-    const dot = sideDx * axisX + sideDy * axisY;
-    const projHalfW = Math.max(
-      halfW * 0.42,
-      Math.hypot(sideDx - dot * axisX, sideDy - dot * axisY),
-    );
+    const sideDx = proj.m00 * px + proj.m01 * py;
+    const sideDy = proj.m10 * px + proj.m11 * py;
+    const projHalfW = halfW * Math.max(0.42, Math.abs(sideDx * axisY - sideDy * axisX));
 
     const scaleX = projHalfW * invPetalHalfW * spec.flipX;
     const scaleY = projLen * invPetalSpanY;
@@ -2104,8 +2085,8 @@ function drawSunflowerHead(
   drawCradleBracts(ctx, head, proj, palette);
   drawBatchedSepals(ctx, head, proj, palette);
 
-  drawPetalRing(ctx, head, proj, BACK_PETAL_SPECS, bank.petalAtlas, petalT, dpr);
-  drawPetalRing(ctx, head, proj, FRONT_PETAL_SPECS, bank.petalAtlas, petalT, dpr);
+  drawPetalRing(ctx, head, proj, BACK_PETAL_SPECS, bank.petalAtlas, petalT, state.wind, dpr);
+  drawPetalRing(ctx, head, proj, FRONT_PETAL_SPECS, bank.petalAtlas, petalT, state.wind, dpr);
 
   drawSeedDisk(ctx, head, proj, palette, bank, diskT);
 }
