@@ -75,6 +75,7 @@ import {
   type SetModeOptions,
   shortestAngleDelta,
   shortestCycleDelta,
+  surfaceWeights,
   TWO_PI,
   unwrapAngleNear,
   yawPitchToDir,
@@ -208,7 +209,6 @@ export class AstroSceneRenderer {
   };
 
   private readonly sunGroup: THREE.Group;
-  private readonly sunMaterial: THREE.ShaderMaterial;
   private readonly sunUniforms: {
     uSunMap: { value: THREE.Texture };
     uTime: { value: number };
@@ -223,7 +223,6 @@ export class AstroSceneRenderer {
   private readonly earthOrbitRoot: THREE.Group;
   private readonly earthAxisGroup: THREE.Group;
   private readonly earthSpinGroup: THREE.Group;
-  private readonly earthMaterial: THREE.ShaderMaterial;
   private readonly earthUniforms: {
     uDayMap: { value: THREE.Texture };
     uNightMap: { value: THREE.Texture };
@@ -247,7 +246,6 @@ export class AstroSceneRenderer {
 
   private readonly orbitalMoonGroup: THREE.Group;
   private readonly orbitalMoonMesh: THREE.Mesh;
-  private readonly orbitalMoonMaterial: THREE.ShaderMaterial;
   private readonly orbitalMoonUniforms: {
     uMoonMap: { value: THREE.Texture };
     uSunDir: { value: THREE.Vector3 };
@@ -262,7 +260,6 @@ export class AstroSceneRenderer {
     uMoonIllumination: { value: number };
   };
   private readonly moonMesh: THREE.Mesh;
-  private readonly moonMaterial: THREE.ShaderMaterial;
   private readonly moonUniforms: {
     uMoonMap: { value: THREE.Texture };
     uSunDir: { value: THREE.Vector3 };
@@ -695,7 +692,6 @@ export class AstroSceneRenderer {
       uniforms: this.sunUniforms,
       transparent: true,
     });
-    this.sunMaterial = sunMaterial;
     this.materials.push(sunMaterial);
     this.sunGroup.add(new THREE.Mesh(sunGeo, sunMaterial));
 
@@ -715,6 +711,8 @@ export class AstroSceneRenderer {
     });
     this.materials.push(sunCoronaMaterial);
     this.sunCoronaMesh = new THREE.Mesh(coronaGeo, sunCoronaMaterial);
+    // The solar disk must occlude the additive corona at every opacity.
+    this.sunCoronaMesh.renderOrder = 1;
     this.sunGroup.add(this.sunCoronaMesh);
     this.sunGroup.scale.setScalar(0.56);
     this.scene.add(this.sunGroup);
@@ -743,7 +741,6 @@ export class AstroSceneRenderer {
       uniforms: this.earthUniforms,
       transparent: true,
     });
-    this.earthMaterial = earthMaterial;
     this.materials.push(earthMaterial);
     this.earthSpinGroup.add(new THREE.Mesh(earthGeo, earthMaterial));
 
@@ -802,7 +799,6 @@ export class AstroSceneRenderer {
       uniforms: this.orbitalMoonUniforms,
       transparent: true,
     });
-    this.orbitalMoonMaterial = orbitalMoonMaterial;
     this.materials.push(orbitalMoonMaterial);
     this.orbitalMoonMesh = new THREE.Mesh(orbitalMoonGeo, orbitalMoonMaterial);
     this.orbitalMoonMesh.rotation.order = "YXZ";
@@ -811,6 +807,8 @@ export class AstroSceneRenderer {
 
     this.scene.add(this.earthOrbitRoot);
 
+    // The coast is a separate view composited over the orbit. Never compare
+    // its geometry to the depth of the fading planets behind it.
     this.dayStageGroup = new THREE.Group();
 
     const moonHaloGeo = new THREE.PlaneGeometry(3.8, 3.8);
@@ -824,6 +822,7 @@ export class AstroSceneRenderer {
       fragmentShader: moonHaloFragmentShader,
       uniforms: this.moonHaloUniforms,
       transparent: true,
+      depthTest: false,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -846,8 +845,9 @@ export class AstroSceneRenderer {
       fragmentShader: moonFragmentShader,
       uniforms: this.moonUniforms,
       transparent: true,
+      depthTest: false,
+      depthWrite: false,
     });
-    this.moonMaterial = moonMaterial;
     this.materials.push(moonMaterial);
     this.moonMesh = new THREE.Mesh(moonGeo, moonMaterial);
     this.moonMesh.position.copy(DAY_MOON_POS);
@@ -880,6 +880,7 @@ export class AstroSceneRenderer {
       fragmentShader: oceanFragmentShader,
       uniforms: this.oceanUniforms,
       transparent: true,
+      depthTest: false,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -1169,13 +1170,13 @@ export class AstroSceneRenderer {
     this.yearSkyQuatWorld.multiplyQuaternions(this.tmpQuat, this.yearSkyQuat);
   }
 
-  private repositionDayStage(fromMode: AstroFocusMode) {
+  private repositionDayStage(fromMode: AstroFocusMode, approach = this.camPos) {
     if (fromMode === "idle" || fromMode === "month") {
       // Descend directly toward Earth's dark night hemisphere so entering Day feels like
       // calmly dropping from orbit through the atmosphere down onto Earth's night coastline.
       const earthPos = this.earthOrbitRoot.position;
-      const dx = earthPos.x - this.camPos.x;
-      const dz = earthPos.z - this.camPos.z;
+      const dx = earthPos.x - approach.x;
+      const dz = earthPos.z - approach.z;
       const horizDist = Math.hypot(dx, dz) || 1;
       const dirX = dx / horizDist;
       const dirZ = dz / horizDist;
@@ -1247,6 +1248,18 @@ export class AstroSceneRenderer {
     }
 
     this.computeModeCameraGoal(toMode, this.goalCamPos, this.goalCamTarget);
+
+    if (!wasFlying && fromMode === "day" && (toMode === "month" || toMode === "idle")) {
+      // The coast may have been entered from the galaxy, or Earth may have moved
+      // while editing days. Move camera, shore and stars together before lift-off.
+      const previousYaw = this.dayYaw;
+      this.repositionDayStage(toMode, this.goalCamPos);
+      this.smoothGalLonShift += shortestAngleDelta(previousYaw, this.dayYaw);
+      this.computeDayCamera(this.camPos, this.camTarget);
+      this.curCamYaw = this.dayYaw;
+      this.prevCamYaw = this.dayYaw;
+      this.prevCamPos.copy(this.camPos);
+    }
 
     let space: FlightSpace = "cylindrical";
     let arcHeight = 0;
@@ -1820,24 +1833,12 @@ export class AstroSceneRenderer {
     const targetMoonOrbitRadius =
       (f.toMode === "month" ? CAROUSEL_MOON_ORBIT_RADIUS : HERO_MOON_ORBIT_RADIUS) * moonDistFactor;
 
-    // Smoothly phased choreography:
-    // - Guides retract early [0.00..0.26] on exit and draw in softly [0.38..0.90] on arrival
-    // - When descending to Day, keep Earth visible deeper into the dive so it swells beneath
-    //   you right before atmospheric entry dissolves seamlessly into the night ocean
-    const earthOutStart = f.toMode === "day" ? 0.22 : 0.14;
-    const earthOutEnd = f.toMode === "day" ? 0.52 : 0.48;
-    const dayInStart = f.fromMode === "idle" || f.fromMode === "month" ? 0.3 : 0.28;
-    const dayInEnd = f.fromMode === "idle" || f.fromMode === "month" ? 0.78 : 0.76;
-
-    this.wEarth = phaseWeight(
-      f.startWEarth,
-      targets.wEarth,
-      u,
-      0.26,
-      0.7,
-      earthOutStart,
-      earthOutEnd,
-    );
+    const surface = surfaceWeights(f, targets, u);
+    this.wEarth = surface.earth;
+    this.wOcean = surface.ocean;
+    this.wMoon = surface.moon;
+    this.wMonthGuide = surface.monthGuide;
+    this.wDayGuide = surface.dayGuide;
     this.wOrbitalMoon = phaseWeight(
       f.startWOrbitalMoon,
       targets.wOrbitalMoon,
@@ -1848,20 +1849,8 @@ export class AstroSceneRenderer {
       0.44,
     );
     this.wSun = phaseWeight(f.startWSun, targets.wSun, u, 0.24, 0.8, 0.08, 0.6);
-    this.wMoon = phaseWeight(f.startWMoon, targets.wMoon, u, dayInStart, dayInEnd, 0.05, 0.42);
-    this.wOcean = phaseWeight(f.startWOcean, targets.wOcean, u, dayInStart, dayInEnd, 0.05, 0.42);
     this.wGalactic = phaseWeight(f.startWGalactic, targets.wGalactic, u, 0.22, 0.82, 0.05, 0.44);
-    this.wMonthGuide = phaseWeight(
-      f.startWMonthGuide,
-      targets.wMonthGuide,
-      u,
-      0.38,
-      0.9,
-      0.0,
-      0.26,
-    );
     this.wYearGuide = phaseWeight(f.startWYearGuide, targets.wYearGuide, u, 0.38, 0.9, 0.0, 0.26);
-    this.wDayGuide = phaseWeight(f.startWDayGuide, targets.wDayGuide, u, 0.4, 0.9, 0.0, 0.26);
     this.starHorizonClip = phaseWeight(
       f.startStarHorizonClip,
       targets.starHorizonClip,
@@ -1962,7 +1951,6 @@ export class AstroSceneRenderer {
     this.earthUniforms.uSunDir.value.copy(this.tmpSunDir);
     this.earthUniforms.uCloudOffset.value = this.elapsed * (this.reducedMotion ? 0 : 0.0022);
     this.earthUniforms.uOpacity.value = this.wEarth;
-    this.earthMaterial.depthWrite = this.wEarth > 0.98;
 
     this.cloudsUniforms.uSunDir.value.copy(this.tmpSunDir);
     this.cloudsUniforms.uCloudOffset.value = this.elapsed * (this.reducedMotion ? 0 : 0.0022);
@@ -1979,19 +1967,16 @@ export class AstroSceneRenderer {
     );
     this.orbitalMoonUniforms.uEarthshine.value = (1 - orbitalIllum) ** 1.35;
     this.orbitalMoonUniforms.uOpacity.value = this.wOrbitalMoon;
-    this.orbitalMoonMaterial.depthWrite = this.wOrbitalMoon > 0.98;
     this.orbitalMoonGroup.visible = this.wOrbitalMoon > 0.005;
 
     this.sunUniforms.uTime.value = this.reducedMotion ? 0 : this.elapsed;
     this.sunUniforms.uOpacity.value = this.wSun;
-    this.sunMaterial.depthWrite = this.wSun > 0.98;
     this.sunCoronaUniforms.uTime.value = this.sunUniforms.uTime.value;
     this.sunCoronaUniforms.uOpacity.value = this.wSun;
     this.sunGroup.visible = this.wSun > 0.005;
 
     this.moonUniforms.uEarthshine.value = this.smoothMoonEarthshine;
     this.moonUniforms.uOpacity.value = this.wMoon;
-    this.moonMaterial.depthWrite = this.wMoon > 0.98;
     this.moonHaloUniforms.uMoonIllumination.value = this.smoothMoonIllum;
     this.moonHaloUniforms.uOpacity.value = this.wMoon;
     this.moonHaloMesh.visible = this.wMoon > 0.005;

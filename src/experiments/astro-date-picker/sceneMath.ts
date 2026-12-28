@@ -173,6 +173,64 @@ export function phaseWeight(
   return THREE.MathUtils.lerp(startVal, targetVal, p);
 }
 
+interface SurfaceFlight {
+  fromMode: AstroFocusMode;
+  toMode: AstroFocusMode;
+  startWEarth: number;
+  startWOcean: number;
+  startWMoon: number;
+  startWMonthGuide: number;
+  startWDayGuide: number;
+}
+
+export function surfaceWeights(f: SurfaceFlight, targets: ModeVisualTargets, u: number) {
+  // Match the coast to Earth's approach. The closer idle camera reaches the surface earlier.
+  const enteringDay = f.toMode === "day" && f.fromMode !== "year";
+  const leavingDay = f.fromMode === "day" && f.toMode !== "year";
+  const outStart = enteringDay ? (f.fromMode === "month" ? 0.28 : 0.21) : 0.14;
+  const outEnd = enteringDay ? (f.fromMode === "month" ? 0.62 : 0.54) : 0.48;
+  const inStart = leavingDay ? (f.toMode === "month" ? 0.17 : 0.23) : 0.26;
+  const inEnd = leavingDay ? (f.toMode === "month" ? 0.54 : 0.59) : 0.7;
+  const coast = (start: number, end: number) =>
+    phaseWeight(
+      start,
+      end,
+      u,
+      enteringDay ? outStart : 0.28,
+      enteringDay ? outEnd : 0.76,
+      leavingDay ? inStart : 0.05,
+      leavingDay ? inEnd : 0.42,
+    );
+  const earth = phaseWeight(f.startWEarth, targets.wEarth, u, inStart, inEnd, outStart, outEnd);
+
+  // Keep both guides out of the dissolve, including when a flight changes direction.
+  const monthGuide = phaseWeight(
+    f.startWMonthGuide,
+    targets.wMonthGuide,
+    u,
+    f.startWEarth < 1 ? inEnd : 0.38,
+    0.94,
+    0,
+    targets.wEarth === 0 ? outStart : 0.26,
+  );
+  const dayGuide = phaseWeight(
+    f.startWDayGuide,
+    targets.wDayGuide,
+    u,
+    f.startWEarth > 0 ? outEnd : 0.4,
+    0.94,
+    0,
+    leavingDay ? inStart : 0.26,
+  );
+  return {
+    earth,
+    ocean: coast(f.startWOcean, targets.wOcean),
+    moon: coast(f.startWMoon, targets.wMoon),
+    monthGuide,
+    dayGuide,
+  };
+}
+
 /**
  * Smooth asymmetric Hermite flight interpolation:
  * - From rest (startVel = 0): zero initial velocity, swift glide, velvety C2 ease-out landing.

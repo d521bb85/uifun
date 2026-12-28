@@ -955,12 +955,7 @@ void main() {
   // Leave room below display white for granulation and cooler spots.
   vec3 color = mix(vec3(1.0, 0.42, 0.09), vec3(1.0, 0.91, 0.64), limb);
   color *= vec3(0.94, 0.70, 0.55) + vec3(0.16, 0.43, 0.68) * granulation;
-  float op = clamp(uOpacity, 0.0, 1.0);
-  float opSafe = max(op, 0.0001);
-  float colorFade = op > 0.0 ? pow(opSafe, 1.4) : 0.0;
-  float alphaFade = op > 0.0 ? pow(opSafe, 2.2) : 0.0;
-  float edgeSoft = mix(smoothstep(0.02, 0.58, ndv), 1.0, smoothstep(0.65, 1.0, op));
-  gl_FragColor = vec4(color * colorFade, alphaFade * edgeSoft);
+  gl_FragColor = vec4(color, uOpacity);
 }
 `;
 
@@ -1006,11 +1001,8 @@ void main() {
     vec3(0.82, 0.46, 0.22) * outerHalo +
     vec3(0.88, 0.92, 1.0) * streak;
 
-  // Keep core and golden outer halo fading in lockstep with a gentle perceptual curve
   float baseAlpha = clamp(core + innerHalo + midHalo + outerHalo + streak, 0.0, 1.0);
-  float op = clamp(uOpacity, 0.0, 1.0);
-  float fade = op > 0.0 ? pow(max(op, 0.0001), 1.5) : 0.0;
-  gl_FragColor = vec4(col * fade, baseAlpha * 0.81 * (1.0 - smoothstep(0.68, 1.0, r)));
+  gl_FragColor = vec4(col, uOpacity * baseAlpha * 0.81 * (1.0 - smoothstep(0.68, 1.0, r)));
 }
 `;
 

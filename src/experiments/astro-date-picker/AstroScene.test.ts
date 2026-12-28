@@ -37,6 +37,7 @@ import {
   shortestAngleDelta,
   shortestCycleDelta,
   smootherstep,
+  surfaceWeights,
   TWO_PI,
   unwrapAngleNear,
   yawPitchToDir,
@@ -100,6 +101,62 @@ describe("date scene motion", () => {
       }
       expect(paints).toBe(30);
       expect(nextFrameDeadline(6000, deadline, false)).toBeGreaterThan(6010);
+    }
+  });
+});
+
+describe("surface transitions", () => {
+  function flight(fromMode: AstroFocusMode, toMode: AstroFocusMode) {
+    const start = getModeVisualTargets(fromMode);
+    return {
+      fromMode,
+      toMode,
+      startWEarth: start.wEarth,
+      startWOcean: start.wOcean,
+      startWMoon: start.wMoon,
+      startWMonthGuide: start.wMonthGuide,
+      startWDayGuide: start.wDayGuide,
+    };
+  }
+
+  it("keeps orbital and lunar guides off fading Earth in both directions", () => {
+    const modes: AstroFocusMode[] = ["idle", "day", "month", "year"];
+    for (const from of modes) {
+      for (const to of modes) {
+        if (from === to) continue;
+        const f = flight(from, to);
+        for (let i = 0; i <= 100; i++) {
+          const state = surfaceWeights(f, getModeVisualTargets(to), i / 100);
+          if (state.earth < 1) expect(state.monthGuide).toBe(0);
+          if (state.earth > 0) expect(state.dayGuide).toBe(0);
+          if ((from === "day" || to === "day") && from !== "year" && to !== "year") {
+            expect(state.earth + state.ocean).toBeCloseTo(1, 9);
+          }
+        }
+      }
+    }
+  });
+
+  it("reverses a descent from the current blend without flashing either guide", () => {
+    const down = flight("month", "day");
+    for (const progress of [0.12, 0.35, 0.48, 0.57, 0.85]) {
+      const start = surfaceWeights(down, getModeVisualTargets("day"), progress);
+      const up = {
+        ...flight("day", "month"),
+        startWEarth: start.earth,
+        startWOcean: start.ocean,
+        startWMoon: start.moon,
+        startWMonthGuide: start.monthGuide,
+        startWDayGuide: start.dayGuide,
+      };
+      const target = getModeVisualTargets("month");
+      expect(surfaceWeights(up, target, 0)).toEqual(start);
+      for (let i = 0; i <= 100; i++) {
+        const frame = surfaceWeights(up, target, i / 100);
+        expect(frame.earth + frame.ocean).toBeCloseTo(1, 9);
+        if (frame.earth < 1) expect(frame.monthGuide).toBe(0);
+        if (frame.earth > 0) expect(frame.dayGuide).toBe(0);
+      }
     }
   });
 });
