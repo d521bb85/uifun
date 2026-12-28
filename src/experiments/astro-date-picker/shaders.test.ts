@@ -36,6 +36,17 @@ describe("GLSL shader safety & browser compatibility", () => {
     }
   });
 
+  it("keeps smoothstep edges in ascending order on all GPUs", () => {
+    for (const [name, source] of entries) {
+      const calls = stripGlslComments(source).matchAll(
+        /smoothstep\(\s*(-?\d+\.?\d*),\s*(-?\d+\.?\d*)\s*,/g,
+      );
+      for (const [, low, high] of calls) {
+        expect(Number(low), name).toBeLessThan(Number(high));
+      }
+    }
+  });
+
   it("avoids pow(x, 2.0) and sin-based hashes that cause NaN or precision banding across GPUs", () => {
     for (const [name, source] of entries) {
       // GLSL ES pow(x, y) is undefined for x < 0 even when y == 2.0 (NaN on Safari/Metal & ANGLE)

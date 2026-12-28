@@ -5,6 +5,7 @@ import {
   computeSnappedSteps,
   DAYS_PER_CARD_WIDTH,
   DEFAULT_CARD_WIDTH_PX,
+  getDragOrigin,
   getStepPxForUnit,
   isEditableUnit,
   MONTHS_PER_CARD_WIDTH,
@@ -59,7 +60,7 @@ describe("dragMath", () => {
     });
     expect(step1.nextSteps).toBe(1);
     expect(step1.nextIso).toBe("2026-02-28");
-    expect(step1.stepIsos).toEqual(["2026-02-28"]);
+    expect(step1.deltaSteps).toBe(1);
     expect(step1.fraction).toBeCloseTo(0.25, 6);
     expect(step1.clampedAtBoundary).toBe(false);
 
@@ -74,11 +75,11 @@ describe("dragMath", () => {
     });
     expect(step2.nextSteps).toBe(2);
     expect(step2.nextIso).toBe("2026-03-31");
-    expect(step2.stepIsos).toEqual(["2026-03-31"]);
+    expect(step2.deltaSteps).toBe(1);
     expect(step2.fraction).toBeCloseTo(0.4, 6);
   });
 
-  it("emits every intermediate ISO when fast dragging jumps multiple days", () => {
+  it("keeps the direction and distance of a fast drag across the end of February", () => {
     const jump = computeDragStepTransition({
       baseIso: "2024-02-27",
       currentIso: "2024-02-27",
@@ -90,7 +91,7 @@ describe("dragMath", () => {
     });
     expect(jump.nextSteps).toBe(3);
     expect(jump.nextIso).toBe("2024-02-01");
-    expect(jump.stepIsos).toEqual(["2024-02-28", "2024-02-29", "2024-02-01"]);
+    expect(jump.deltaSteps).toBe(3);
     expect(jump.fraction).toBeCloseTo(0.1, 6);
   });
 
@@ -107,7 +108,7 @@ describe("dragMath", () => {
     expect(hitMaxYear.clampedAtBoundary).toBe(true);
     expect(hitMaxYear.nextSteps).toBe(1);
     expect(hitMaxYear.nextIso).toBe("2026-06-15");
-    expect(hitMaxYear.stepIsos).toEqual([]);
+    expect(hitMaxYear.deltaSteps).toBe(0);
 
     // Peeking past max month zeroes visual fraction so Earth doesn't drift into forbidden month
     const peekMaxMonth = computeDragStepTransition({
@@ -121,6 +122,62 @@ describe("dragMath", () => {
     });
     expect(peekMaxMonth.clampedAtBoundary).toBe(true);
     expect(peekMaxMonth.fraction).toBe(0);
+  });
+
+  it("preserves the first movement beyond tap slop and resists jitter on reversal", () => {
+    expect(getDragOrigin(100, 52, "mouse")).toBe(105);
+    expect(getDragOrigin(100, -50, "touch")).toBe(92);
+    expect(computeSnappedSteps(0.61, 0, 0.6)).toBe(1);
+    expect(computeSnappedSteps(0.49, 1, 0.6)).toBe(1);
+    expect(computeSnappedSteps(0.39, 1, 0.6)).toBe(0);
+  });
+
+  it("counts whole turns in either direction without losing the anchor", () => {
+    const input = {
+      baseIso: "2024-01-31",
+      currentIso: "2024-01-31",
+      unit: "month" as const,
+      min: "0001-01-01",
+      max: "9999-12-31",
+      appliedSteps: 0,
+    };
+    const turn = computeDragStepTransition({ ...input, rawSteps: -12 });
+    expect(turn.nextIso).toBe(input.baseIso);
+    expect(turn.deltaSteps).toBe(-12);
+    const next = computeDragStepTransition({
+      ...input,
+      appliedSteps: turn.nextSteps,
+      rawSteps: -11,
+    });
+    expect(next.nextIso).toBe("2024-02-29");
+    expect(next.deltaSteps).toBe(1);
+    expect(computeDragStepTransition({ ...input, rawSteps: 1_200_002 }).nextIso).toBe("2024-03-31");
+  });
+
+  it("consumes only the years before a limit and reverses from the boundary", () => {
+    const input = {
+      baseIso: "2024-02-29",
+      currentIso: "2024-02-29",
+      unit: "year" as const,
+      min: "2000-01-01",
+      max: "2026-02-28",
+      appliedSteps: 0,
+    };
+    const hit = computeDragStepTransition({ ...input, rawSteps: 32.5 });
+    expect(hit).toMatchObject({
+      nextIso: input.max,
+      nextSteps: 2,
+      fraction: 0,
+      clampedAtBoundary: true,
+    });
+    const back = computeDragStepTransition({
+      ...input,
+      currentIso: hit.nextIso,
+      appliedSteps: 2,
+      rawSteps: 1.25,
+    });
+    expect(back.nextIso).toBe("2025-02-28");
+    expect(back.fraction).toBeCloseTo(0.25);
   });
 
   it("distinguishes horizontal touch scrubbing from vertical page scrolling", () => {

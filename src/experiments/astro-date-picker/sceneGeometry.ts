@@ -33,8 +33,8 @@ export const DAY_GUIDE_HALF_SPAN = 4.2;
 export const DAY_GUIDE_DAY_SPACING = 0.215;
 
 // Constant-speed coastal tidal drift: gentle ramp-up/down with steady cruise velocity
-export const TIDE_DRIFT_SPEED = 0.16;
-export const TIDE_DRIFT_ACCEL = 0.7;
+export const TIDE_DRIFT_SPEED = 0.38;
+export const TIDE_DRIFT_ACCEL = 1.2;
 export const TIDE_ARRIVAL_BAND = 0.035;
 
 // Constant-speed lunar orbital catch-up relative to Earth (co-orbiting the Sun with Earth)
@@ -458,8 +458,8 @@ export function createCoastalGeometry(collector: SceneResourceCollector) {
   // Non-uniform coastal mesh concentrating vertex density in the foreground swash & surf zone
   // while extending cleanly out to the distant oceanic horizon (z = -115) and back to z = +5.8
   // so elevated atmospheric descent/ascent glides never reveal a near or side mesh edge.
-  const segX = 180;
-  const segZ = 168;
+  const segX = 128;
+  const segZ = 120;
   const cols = segX + 1;
   const rows = segZ + 1;
   const positions = new Float32Array(cols * rows * 3);

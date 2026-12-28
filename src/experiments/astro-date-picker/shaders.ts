@@ -48,12 +48,17 @@ void main() {
   vec3 nightLights = texture2D(uNightMap, vUv).rgb;
   float oceanMask = texture2D(uSpecularMap, vUv).r;
 
-  vec2 cloudUv = vec2(fract(vUv.x + uCloudOffset), vUv.y);
+  float latitude = (vUv.y - 0.5) * 3.141593;
+  float zonalDrift = uCloudOffset * (0.82 + 0.18 * cos(4.0 * latitude));
+  vec2 cloudUv = vec2(vUv.x + zonalDrift, vUv.y);
   float cloudDensity = texture2D(uCloudMap, cloudUv).r;
-  vec2 shadowUv = vec2(fract(vUv.x + uCloudOffset - 0.0024), clamp(vUv.y + 0.0012, 0.001, 0.999));
+  float ndl = dot(N, L);
+  // Follow the ray towards the Sun through the cloud shell. Convert tangent
+  // distance to longitude and latitude, bounding the offset at grazing angles.
+  vec2 sunSlope = vec2(dot(L, vTangent), dot(L, vBitangent)) / max(ndl, 0.27);
+  vec2 shadowUv = cloudUv + sunSlope * vec2(0.00155 / max(cos(latitude), 0.22), 0.0031);
   float cloudShadow = texture2D(uCloudMap, shadowUv).r;
 
-  float ndl = dot(N, L);
   float bumpedNdl = dot(bumpedN, L);
   float dayFactor = smoothstep(-0.08, 0.16, ndl);
   float diffuse = max(bumpedNdl, 0.0);
@@ -72,20 +77,20 @@ void main() {
   vec3 oceanSpec = vec3(1.0, 0.96, 0.9) * (specSharp + specBroad) * oceanMask * smoothstep(0.02, 0.26, ndl) * (1.0 - cloudDensity * 0.82);
   vec3 oceanFresnel = vec3(0.14, 0.42, 0.82) * fresnel * oceanMask * 0.42 * dayFactor;
 
-  float termDist = (ndl + 0.015) / 0.048;
+  float termDist = (ndl + 0.005) / 0.082;
   float terminatorBand = exp(-(termDist * termDist));
-  vec3 twilightTint = vec3(0.95, 0.42, 0.18) * terminatorBand * 0.12 * (1.0 - cloudDensity * 0.4);
+  vec3 twilightTint = vec3(0.95, 0.42, 0.18) * terminatorBand * 0.058 * (1.0 - cloudDensity * 0.4);
 
   float limbScatter = pow(invNdv, 3.1) * smoothstep(-0.14, 0.3, ndl);
   vec3 rayleigh = vec3(0.24, 0.6, 1.0) * limbScatter * 0.72;
 
-  float nightFactor = smoothstep(0.06, -0.18, ndl);
+  float nightFactor = (1.0 - smoothstep(-0.18, 0.06, ndl));
   vec3 cityGlow = nightLights * vec3(1.0, 0.8, 0.48) * nightFactor * (1.0 - cloudDensity * 0.56) * 1.9;
 
   // Starlight & moonlit fill so the darkest side retains readable landmass/ocean contrast and form
   float nightRelief = 0.76 + 0.24 * max(dot(bumpedN, normalize(V + vec3(0.0, 0.28, 0.0))), 0.0);
-  vec3 nightLand = (dayColor * vec3(0.11, 0.155, 0.245) + vec3(0.016, 0.026, 0.048)) * nightRelief;
-  vec3 nightOcean = (dayColor * vec3(0.068, 0.105, 0.178) + vec3(0.008, 0.016, 0.036)) * nightRelief;
+  vec3 nightLand = (dayColor * vec3(0.11, 0.155, 0.245) + vec3(0.021, 0.034, 0.061)) * nightRelief;
+  vec3 nightOcean = (dayColor * vec3(0.068, 0.105, 0.178) + vec3(0.011, 0.023, 0.05)) * nightRelief;
   vec3 nightAmbient = mix(nightLand, nightOcean, oceanMask) * (0.45 + 0.55 * nightFactor);
 
   // Subtle cool atmospheric rim along the dark limb so Earth's spherical outline stays clearly defined
@@ -122,7 +127,9 @@ varying vec3 vWorldNormal;
 varying vec3 vWorldPos;
 
 void main() {
-  vec2 cloudUv = vec2(fract(vUv.x + uCloudOffset), vUv.y);
+  float latitude = (vUv.y - 0.5) * 3.141593;
+  float zonalDrift = uCloudOffset * (0.82 + 0.18 * cos(4.0 * latitude));
+  vec2 cloudUv = vec2(vUv.x + zonalDrift, vUv.y);
   float cloud = texture2D(uCloudMap, cloudUv).r;
   float alpha = smoothstep(0.14, 0.86, cloud) * 0.88;
   if (alpha < 0.01) discard;
@@ -252,14 +259,16 @@ void main() {
   float softTerm = smoothstep(-0.04, 0.08, geomNdl);
   float litMask = softTerm * mix(ndl, lommel * 1.55, 0.78);
 
-  vec3 sunlit = albedo * vec3(1.03, 1.0, 0.95) * litMask * 1.38;
+  // Dust shadows disappear as the Sun approaches the viewing direction.
+  float opposition = smoothstep(0.91, 1.0, dot(V, L));
+  vec3 sunlit = albedo * vec3(1.03, 1.0, 0.95) * litMask * (1.52 + 0.23 * opposition);
 
   // Cool slate-blue Earthshine illuminating the dark lunar disk so even New Moon reads subtly
   float darkSide = 1.0 - smoothstep(-0.08, 0.14, geomNdl);
   float geomInvNdv = max(1.0 - clamp(dot(N, V), 0.0, 1.0), 0.0001);
   float rimSoft = 0.7 + 0.35 * pow(geomInvNdv, 2.2);
   vec3 earthshineCol =
-    albedo * vec3(0.14, 0.2, 0.32) * (0.14 + 0.34 * uEarthshine) * darkSide * rimSoft +
+    albedo * vec3(0.14, 0.2, 0.32) * (0.16 + 0.54 * uEarthshine) * darkSide * rimSoft +
     vec3(0.04, 0.07, 0.13) * pow(geomInvNdv, 3.6) * darkSide * (0.35 + 0.65 * uEarthshine);
 
   vec3 color = sunlit + earthshineCol;
@@ -331,7 +340,7 @@ void main() {
   float absAlong = abs(vUv.x);
   // Crisp clearance gap around the Moon disc (scales dynamically with perigee/apogee diameter)
   float moonClear = smoothstep(uMoonClearInner, uMoonClearOuter, absAlong);
-  float endFade = smoothstep(uHalfSpan, uHalfSpan * 0.28, absAlong);
+  float endFade = 1.0 - smoothstep(uHalfSpan * 0.28, uHalfSpan, absAlong);
   if (moonClear * endFade < 0.002) discard;
 
   // Partition-of-unity 1px-feathered hairline: constant integrated brightness at every sub-pixel offset
@@ -341,13 +350,13 @@ void main() {
   // minor tick = 1 exact day, major tick = exact phase quarter (29.530588853 / 4 = 7.382647213d)
   float dayCoord = vUv.x / uDaySpacing + uSynodicAge;
   float fwDay = max(fwidth(dayCoord), 0.004);
-  float dayAA = smoothstep(0.28, 0.08, fwDay);
+  float dayAA = (1.0 - smoothstep(0.08, 0.28, fwDay));
   float dayTick = (1.0 - smoothstep(fwDay * 0.45, fwDay * 1.55, abs(fract(dayCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.32, 0.32 + fwY * 1.2, across)) * dayAA;
 
   float quarterCoord = dayCoord / 7.38264721325;
   float fwQuarter = max(fwidth(quarterCoord), 0.002);
-  float quarterAA = smoothstep(0.28, 0.08, fwQuarter);
+  float quarterAA = (1.0 - smoothstep(0.08, 0.28, fwQuarter));
   float quarterTick = (1.0 - smoothstep(fwQuarter * 0.5, fwQuarter * 1.6, abs(fract(quarterCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.74, 0.74 + fwY * 1.2, across)) * quarterAA;
 
@@ -391,7 +400,7 @@ float evalOceanWaves(float s, float sRel, float along, float t, float swellEnerg
   // Waves compress slightly and shoal as they approach the beach (sRel -> 0)
   float shoalArg = (sRel + 1.15) / 0.95;
   float shoalBoost = 1.0 + 0.42 * exp(-(shoalArg * shoalArg));
-  float shoreAtten = smoothstep(0.18, -0.58, sRel);
+  float shoreAtten = (1.0 - smoothstep(-0.58, 0.18, sRel));
   float amp = (0.024 + 0.048 * swellEnergy) * shoalBoost * shoreAtten;
 
   // Primary long-period ocean swell rolling diagonally onto the beach in world coordinates
@@ -436,7 +445,7 @@ void main() {
   float sRel = s - sEq;
 
   float distZ = max(0.0, 2.0 - pos.z);
-  float nearFade = smoothstep(78.0, 10.0, distZ);
+  float nearFade = (1.0 - smoothstep(10.0, 78.0, distZ));
   float horizonCurve = -0.000045 * max(distZ - 26.0, 0.0) * max(distZ - 26.0, 0.0);
 
   float crest = 0.0;
@@ -578,21 +587,20 @@ float waveField(vec2 p, float t) {
   return h;
 }
 
-void main() {
-  float distZ = max(0.0, 2.0 - vLocalPos.z);
-  if (distZ >= 114.0) discard;
+struct Swash {
+  float depth;
+  float leadingFoam;
+  float innerBoreFoam;
+  float trailFoam;
+  float meniscusRim;
+  float meniscusSlope;
+  float contactShadow;
+};
 
-  vec2 xz = vLocalPos.xz;
-  vec3 localToCam = uLocalCamPos - vLocalPos;
-  float distCam = length(localToCam);
-
-  float shoreX = shoreCenterX(vLocalPos.z);
-  float s = (vLocalPos.x - shoreX) * 0.946;
-  float along = vLocalPos.z * 0.946 - vLocalPos.x * 0.322;
-
-  float tideBaseY = mix(-0.062, 0.068, uTideLevel);
-  float sEq = tideBaseY / 0.072;
-  float sRel = s - sEq;
+Swash evaluateSwash(float sRel, float along) {
+  Swash result = Swash(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  // Neither the highest run-up nor its foam trail reaches beyond this strip.
+  if (sRel < -3.5 || sRel > 2.0) return result;
 
   // Evaluate a coherent 2-wave coastal swash train (half-cycle offset from the same swell)
   // so an incoming lower wave naturally rolls in as a soft frothy bore and seamlessly overtakes
@@ -632,14 +640,6 @@ void main() {
 
   float outerEdgeS = max(edgeS[0], edgeS[1]);
 
-  float swashDepth = 0.0;
-  float leadingFoam = 0.0;
-  float innerBoreFoam = 0.0;
-  float trailFoam = 0.0;
-  float meniscusRim = 0.0;
-  float meniscusSlope = 0.0;
-  float contactShadow = 0.0;
-
   for (int k = 0; k < 2; k++) {
     float fk = float(k);
     float reach = waveReach[k];
@@ -660,7 +660,7 @@ void main() {
     float shadowArg = (distBehind + 0.008) / 0.016;
     float shadow = exp(-(shadowArg * shadowArg))
       * (0.22 + 0.78 * smoothstep(-0.25, 0.45, vel)) * isOuter;
-    contactShadow = max(contactShadow, shadow);
+    result.contactShadow = max(result.contactShadow, shadow);
 
     if (distBehind > -0.06) {
       // Thin physical water film tapering smoothly into a curved liquid meniscus at the outer shoreline
@@ -671,7 +671,7 @@ void main() {
       float outerLip = exp(-(outerLipArg * outerLipArg)) * (0.0028 + 0.0050 * uprush) * isOuter;
       float innerRoll = exp(-(innerRollArg * innerRollArg)) * 0.0055 * innerAdvance;
       float layerDepth = sheet + (outerLip + innerRoll) * smoothstep(-0.01, 0.02, distBehind);
-      swashDepth = max(swashDepth, layerDepth);
+      result.depth = max(result.depth, layerDepth);
 
       // Curved 3D wave slope:
       // - Outer wave: crisp narrow liquid lip catching lunar glint on sand
@@ -683,44 +683,60 @@ void main() {
       float innerSlope = -innerSlopeArg * exp(-(innerSlopeArg * innerSlopeArg))
         * 0.52 * innerAdvance;
       float combinedSlope = outerSlope + innerSlope;
-      if (abs(combinedSlope) > abs(meniscusSlope)) {
-        meniscusSlope = combinedSlope;
+      if (abs(combinedSlope) > abs(result.meniscusSlope)) {
+        result.meniscusSlope = combinedSlope;
       }
 
       // Razor-thin specular meniscus ONLY at the outer water-meets-sand boundary
       float rimArg = (distBehind - 0.022) / 0.020;
       float rim = exp(-(rimArg * rimArg))
         * (0.20 + 0.80 * smoothstep(-0.35, 0.45, vel)) * isOuter;
-      meniscusRim = max(meniscusRim, rim);
+      result.meniscusRim = max(result.meniscusRim, rim);
 
       // Leading-edge lacy seafoam concentrated along the outermost shoreline
       float lipBand = smoothstep(-0.006, 0.016, distBehind)
         * exp(-max(distBehind - 0.014, 0.0) / (0.088 + 0.055 * uprush));
       float lipStrength = (0.28 + 0.72 * smoothstep(-0.45, 0.45, vel)) * (0.55 + 0.45 * uSwellEnergy) * isOuter;
-      leadingFoam = max(leadingFoam, lipBand * lipStrength);
+      result.leadingFoam = max(result.leadingFoam, lipBand * lipStrength);
 
       // Soft, organically feathered tumbling whitewater bore for an incoming lower wave rolling over backwash
       if (innerAdvance > 0.001) {
         float boreFront = smoothstep(-0.045, 0.075, distBehind)
           * exp(-max(distBehind - 0.055, 0.0) / (0.20 + 0.12 * uprush));
         float boreAlongVar = 0.48 + 0.52 * fbm(vec2(along * 0.62 + fk * 3.7, uTime * 0.055 + fk * 1.9));
-        innerBoreFoam = max(innerBoreFoam, boreFront * boreAlongVar * innerAdvance * (0.45 + 0.55 * uSwellEnergy));
+        result.innerBoreFoam = max(result.innerBoreFoam, boreFront * boreAlongVar * innerAdvance * (0.45 + 0.55 * uSwellEnergy));
       }
 
       // Delicate gossamer trailing foam web dragged across the shallow water sheet
       float trailBand = smoothstep(0.02, 0.14, distBehind) * exp(-max(distBehind - 0.12, 0.0) / 0.46);
       float trailFade = (0.22 + 0.52 * reach) * (isOuter + innerAdvance * 0.45);
-      trailFoam = max(trailFoam, trailBand * trailFade * (0.45 + 0.55 * uSwellEnergy));
+      result.trailFoam = max(result.trailFoam, trailBand * trailFade * (0.45 + 0.55 * uSwellEnergy));
     }
   }
 
-  // Smooth continuous wet-sand high-water reach envelope (never jumps between wave cycles)
-  float peakReachEnv = -0.44 + (0.90 + 0.58 * uSwellEnergy)
-    + (fbm(vec2(along * 0.52, uTime * 0.025)) - 0.5) * 0.30;
+  return result;
+}
 
+void main() {
+  float distZ = max(0.0, 2.0 - vLocalPos.z);
+  if (distZ >= 114.0) discard;
+
+  vec2 xz = vLocalPos.xz;
+  vec3 localToCam = uLocalCamPos - vLocalPos;
+  float distCam = length(localToCam);
+
+  float shoreX = shoreCenterX(vLocalPos.z);
+  float s = (vLocalPos.x - shoreX) * 0.946;
+  float along = vLocalPos.z * 0.946 - vLocalPos.x * 0.322;
+
+  float tideBaseY = mix(-0.062, 0.068, uTideLevel);
+  float sEq = tideBaseY / 0.072;
+  float sRel = s - sEq;
+
+  Swash swash = evaluateSwash(sRel, along);
   float sandH = beachBedHeight(s);
   float deepDepth = max(0.0, (tideBaseY + vWaveHeight) - sandH);
-  float waterDepth = max(deepDepth, swashDepth);
+  float waterDepth = max(deepDepth, swash.depth);
 
   // Distance attenuation for micro-detail to avoid shimmer near the far horizon
   float detailFade = mix(1.0, 0.35, clamp(distCam / 26.0, 0.0, 1.0));
@@ -743,12 +759,15 @@ void main() {
   // Skip sand micro-grain evaluation in deep open water where Beer-Lambert transmittance is <0.0001
   vec3 sandColor = vec3(0.0);
   if (waterDepth <= 0.25) {
+    // Smooth continuous wet-sand high-water reach envelope (never jumps between wave cycles)
+    float peakReachEnv = -0.44 + (0.90 + 0.58 * uSwellEnergy)
+      + (fbm(vec2(along * 0.52, uTime * 0.025)) - 0.5) * 0.30;
     // Wet sand envelope: recently washed swash zone + slower receding tidal memory pinned to world sand
     float wetMemoryExtra = max(uWetTideMemory - uTideLevel, 0.0) * 2.26;
     float wetNoise = (fbm(vec2(along * 0.95, s * 1.4)) - 0.5) * 0.18;
     float wetLimitS = peakReachEnv + 0.18 + wetMemoryExtra + wetNoise;
-    float wetness = smoothstep(wetLimitS + 0.28, wetLimitS - 0.08, sRel);
-    float dampness = smoothstep(wetLimitS + 0.92, wetLimitS - 0.05, sRel);
+    float wetness = 1.0 - smoothstep(wetLimitS - 0.08, wetLimitS + 0.28, sRel);
+    float dampness = 1.0 - smoothstep(wetLimitS - 0.05, wetLimitS + 0.92, sRel);
 
     // Fine coastal sand micro-grain & subtle wet wave-wash undulations so reflections look organic, not plastic
     float sandGrain1 = noise(xz * 18.0);
@@ -785,7 +804,7 @@ void main() {
       + wetReflect * wetness * 0.86
       + (skyGrad * 0.14 + moonColor * dampMoonSpec) * dampness * (1.0 - wetness);
     // Crisp micro contact darkening right ahead of the advancing liquid lip
-    sandColor *= 1.0 - contactShadow * 0.28;
+    sandColor *= 1.0 - swash.contactShadow * 0.28;
   }
 
   // ---------------- OCEAN WATER & SWASH FILM ----------------
@@ -802,7 +821,7 @@ void main() {
 
     float choppiness = (0.14 + 0.19 * uSwellEnergy) * rippleScale * mix(1.0, 0.45, clamp(distCam / 26.0, 0.0, 1.0));
     // Combine sculpted macro swell slopes + capillary ripples + curved swash meniscus lip
-    vec2 meniscusTilt = vec2(0.946, 0.322) * meniscusSlope * 0.36;
+    vec2 meniscusTilt = vec2(0.946, 0.322) * swash.meniscusSlope * 0.36;
     vec2 macroSlope = vWaveSlope * smoothstep(0.004, 0.075, waterDepth) * 1.45;
     vec3 waterN = normalize(vec3(
       macroSlope.x + (h0 - hx) / eps * choppiness + meniscusTilt.x,
@@ -818,7 +837,7 @@ void main() {
     float transmittance = exp(-waterDepth * 38.0);
     vec3 deepWaterCol = vec3(0.007, 0.017, 0.038);
     vec3 shallowTint = vec3(0.014, 0.034, 0.062);
-    vec3 waterBody = mix(deepWaterCol, shallowTint, smoothstep(0.18, 0.01, waterDepth));
+    vec3 waterBody = mix(deepWaterCol, shallowTint, (1.0 - smoothstep(0.01, 0.18, waterDepth)));
     vec3 underWater = mix(waterBody, sandColor * 0.78, transmittance * 0.86);
 
     waterColor = mix(underWater, skyGrad, clamp(fresnel * 0.84, 0.0, 1.0));
@@ -831,7 +850,7 @@ void main() {
     // Soften pin-glitter slightly in smooth glassy swash film while keeping meniscus highlight crisp
     float glitterMask = mix(0.65, 1.0, rippleScale);
     waterColor += moonColor * (glitterPin * glitterMask + glitterMid + glitterWide) * moonSpecBright;
-    waterColor += moonColor * meniscusRim * (0.12 + 0.58 * moonSpecBright) * (0.35 + 0.65 * pow(ndh, 10.0));
+    waterColor += moonColor * swash.meniscusRim * (0.12 + 0.58 * moonSpecBright) * (0.35 + 0.65 * pow(ndh, 10.0));
 
     // Subtle moonlit translucency / subsurface glow on shoaling wave crests
     float sssCrest = smoothstep(0.014, 0.052, vWaveHeight) * (0.28 + 0.72 * uSwellEnergy) * (0.22 + 0.78 * moonBright);
@@ -845,23 +864,23 @@ void main() {
   float trailFoamMask = 0.0;
   float breakerFoam = 0.0;
 
-  if (leadingFoam + innerBoreFoam + trailFoam > 0.001) {
+  if (swash.leadingFoam + swash.innerBoreFoam + swash.trailFoam > 0.001) {
     // World-space foam coordinates drifting gently shoreward so tide-level shifts never slide foam like a decal
     vec2 foamUv = vec2(along * 1.15, s * 2.1 - uTime * 0.10);
     float lace = foamLace(foamUv, uTime);
     float fineBubbles = noise(foamUv * 9.5 + vec2(uTime * 0.06, 0.0));
 
     // 1) Crisp lacy foam along the outer swash leading edge where the wave meets sand
-    edgeFoamMask = leadingFoam * smoothstep(0.12, 0.72, lace * 0.8 + fineBubbles * 0.25);
+    edgeFoamMask = swash.leadingFoam * smoothstep(0.12, 0.72, lace * 0.8 + fineBubbles * 0.25);
     // Continuous ultra-thin bubbly rim right at the outer advancing lip
-    rimSpark = leadingFoam * smoothstep(0.32, 0.84, leadingFoam + fineBubbles * 0.28) * 0.54;
+    rimSpark = swash.leadingFoam * smoothstep(0.32, 0.84, swash.leadingFoam + fineBubbles * 0.28) * 0.54;
 
     // 2) Soft, organically broken frothy whitewater on an incoming lower roller gliding over thin backwash
     float boreTexture = smoothstep(0.24, 0.80, lace * 0.72 + fineBubbles * 0.32);
-    innerBoreMask = innerBoreFoam * boreTexture * 0.68;
+    innerBoreMask = swash.innerBoreFoam * boreTexture * 0.68;
 
     // 3) Gossamer trailing foam lace across the shallow swash sheet
-    trailFoamMask = trailFoam * smoothstep(0.42, 0.86, lace) * 0.64;
+    trailFoamMask = swash.trailFoam * smoothstep(0.42, 0.86, lace) * 0.64;
   }
 
   // 4) Soft shorebreak whitewater on shoaling crests in the surf zone
@@ -897,7 +916,7 @@ void main() {
   finalColor = mix(finalColor, horizonSky, horizonBlend * 0.94) + vec3(0.12, 0.21, 0.36) * horizonGlow;
 
   // Feather extreme far edge smoothly into skybox so there is never a harsh razor horizon step
-  float farAlpha = smoothstep(114.0, 62.0, distZ);
+  float farAlpha = (1.0 - smoothstep(62.0, 114.0, distZ));
   gl_FragColor = vec4(finalColor, farAlpha * uOpacity);
 }
 `;
@@ -926,19 +945,16 @@ varying vec3 vNormal;
 varying vec3 vViewDir;
 
 void main() {
-  vec2 uv1 = vec2(fract(vUv.x + uTime * 0.0045), vUv.y);
-  vec2 uv2 = vec2(fract(vUv.x - uTime * 0.0028 + 0.37), clamp(vUv.y + sin(uTime * 0.09) * 0.004, 0.001, 0.999));
-  vec3 tex = texture2D(uSunMap, uv1).rgb * 0.65 + texture2D(uSunMap, uv2).rgb * 0.35;
-
+  // One rotating photosphere. Higher latitudes rotate more slowly than the equator.
+  float sinLat = sin((vUv.y - 0.5) * 3.141593);
+  float rotation = uTime * 0.0045 * (1.0 - 0.2 * sinLat * sinLat);
+  vec3 surface = texture2D(uSunMap, vUv + vec2(rotation, 0.0)).rgb;
+  float granulation = dot(surface, vec3(0.64, 0.32, 0.04));
   float ndv = clamp(dot(normalize(vNormal), normalize(vViewDir)), 0.0, 1.0);
-  float limbDarkening = pow(max(ndv, 0.0001), 0.36);
-  float pulse = 1.0 + 0.065 * sin(uTime * 0.62) + 0.032 * sin(uTime * 1.17 + 1.4);
-  vec3 coreCol = vec3(2.2, 1.92, 1.48) * pulse;
-  vec3 limbCol = vec3(1.35, 0.62, 0.18) * (0.94 + 0.09 * pulse);
-
-  vec3 color = mix(limbCol, coreCol, limbDarkening) * (0.78 + 0.48 * tex);
-  // Attenuate HDR disc intensity & soften limb faster than the corona so the Sun melts
-  // smoothly into its golden glow without ever leaving a bare white circle; exact 1:1 at uOpacity == 1.0.
+  float limb = sqrt(ndv);
+  // Leave room below display white for granulation and cooler spots.
+  vec3 color = mix(vec3(1.0, 0.42, 0.09), vec3(1.0, 0.91, 0.64), limb);
+  color *= vec3(0.94, 0.70, 0.55) + vec3(0.16, 0.43, 0.68) * granulation;
   float op = clamp(uOpacity, 0.0, 1.0);
   float opSafe = max(op, 0.0001);
   float colorFade = op > 0.0 ? pow(opSafe, 1.4) : 0.0;
@@ -968,7 +984,7 @@ void main() {
   float r = length(p);
   if (r > 1.0) discard;
 
-  float breathe = 1.0 + 0.13 * sin(uTime * 0.62) + 0.065 * sin(uTime * 1.17 + 1.4);
+  float breathe = 1.0 + 0.045 * sin(uTime * 0.62) + 0.023 * sin(uTime * 1.17 + 1.4);
   float rScaled = r / (0.96 + 0.06 * breathe);
 
   float core = exp(-rScaled * 8.4) * 2.1 * (0.94 + 0.08 * breathe);
@@ -994,7 +1010,7 @@ void main() {
   float baseAlpha = clamp(core + innerHalo + midHalo + outerHalo + streak, 0.0, 1.0);
   float op = clamp(uOpacity, 0.0, 1.0);
   float fade = op > 0.0 ? pow(max(op, 0.0001), 1.5) : 0.0;
-  gl_FragColor = vec4(col * fade, baseAlpha);
+  gl_FragColor = vec4(col * fade, baseAlpha * 0.81 * (1.0 - smoothstep(0.68, 1.0, r)));
 }
 `;
 
@@ -1052,7 +1068,7 @@ void main() {
   // Wrap each star seamlessly along the [-23, 23] Orion Spur axis so scrubbing years never snaps
   float span = 46.0;
   float along = mod(position.x - uDrift + span * 0.5, span) - span * 0.5;
-  float edgeFade = smoothstep(23.0, 17.5, abs(along));
+  float edgeFade = (1.0 - smoothstep(17.5, 23.0, abs(along)));
 
   vec3 pos = vec3(
     along,
@@ -1194,8 +1210,8 @@ void main() {
 
   // Smoothly dissolve both ends into space, matching the galactic guide's fade behavior
   float arcFade = dAngle < 0.0
-    ? smoothstep(1.25, 0.36, absAngle)
-    : smoothstep(0.68, 0.22, absAngle);
+    ? (1.0 - smoothstep(0.36, 1.25, absAngle))
+    : (1.0 - smoothstep(0.22, 0.68, absAngle));
   if (arcFade < 0.002) discard;
 
   float hairline = 1.0 - smoothstep(fwY * 0.5, fwY * 1.5, across);
@@ -1203,13 +1219,13 @@ void main() {
   // Crisp perpendicular engineering graduations: 48 minor ticks (4/month) + 12 major month ticks
   float minorCoord = vUv.x * (48.0 / 6.2831853);
   float fwMinor = max(fwidth(minorCoord), 0.004);
-  float minorAntiAlias = smoothstep(0.28, 0.08, fwMinor);
+  float minorAntiAlias = (1.0 - smoothstep(0.08, 0.28, fwMinor));
   float minorTick = (1.0 - smoothstep(fwMinor * 0.45, fwMinor * 1.55, abs(fract(minorCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.32, 0.32 + fwY * 1.2, across)) * minorAntiAlias;
 
   float majorCoord = vUv.x * (12.0 / 6.2831853);
   float fwMajor = max(fwidth(majorCoord), 0.002);
-  float majorAntiAlias = smoothstep(0.28, 0.08, fwMajor);
+  float majorAntiAlias = (1.0 - smoothstep(0.08, 0.28, fwMajor));
   float majorTick = (1.0 - smoothstep(fwMajor * 0.5, fwMajor * 1.6, abs(fract(majorCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.72, 0.72 + fwY * 1.2, across)) * majorAntiAlias;
 
@@ -1258,7 +1274,7 @@ void main() {
   float screenRadii = sepAng / max(sunAngR, 1e-5);
   // Crisp clearance gap right outside the Sun's bright core, matching the Lunar guide
   float sunClear = smoothstep(1.30, 1.88, screenRadii);
-  float endFade = smoothstep(5.4, 1.7, absAlong);
+  float endFade = (1.0 - smoothstep(1.7, 5.4, absAlong));
   if (sunClear * endFade < 0.002) discard;
 
   float hairline = 1.0 - smoothstep(fwY * 0.5, fwY * 1.5, across);
@@ -1266,13 +1282,13 @@ void main() {
   // Crisp perpendicular engineering graduations synced 1:1 with galactic drift (1 tick = 1 year)
   float yearCoord = (vUv.x + uDrift) / 0.36;
   float fwYear = max(fwidth(yearCoord), 0.004);
-  float yearAntiAlias = smoothstep(0.28, 0.08, fwYear);
+  float yearAntiAlias = (1.0 - smoothstep(0.08, 0.28, fwYear));
   float yearTick = (1.0 - smoothstep(fwYear * 0.45, fwYear * 1.55, abs(fract(yearCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.32, 0.32 + fwY * 1.2, across)) * yearAntiAlias;
 
   float decadeCoord = (vUv.x + uDrift) / 3.6;
   float fwDecade = max(fwidth(decadeCoord), 0.002);
-  float decadeAntiAlias = smoothstep(0.28, 0.08, fwDecade);
+  float decadeAntiAlias = (1.0 - smoothstep(0.08, 0.28, fwDecade));
   float decadeTick = (1.0 - smoothstep(fwDecade * 0.5, fwDecade * 1.6, abs(fract(decadeCoord + 0.5) - 0.5))) *
     (1.0 - smoothstep(0.72, 0.72 + fwY * 1.2, across)) * decadeAntiAlias;
 

@@ -5,6 +5,7 @@ import {
   isSceneValueAnimating,
   type SceneValueAnimationState,
 } from "./AstroScene";
+import { computeAstroState, SYNODIC_MONTH_DAYS } from "./astronomy";
 import {
   createCoastalGeometry,
   createGalacticGuide,
@@ -15,16 +16,20 @@ import {
 } from "./sceneGeometry";
 import {
   type AstroFocusMode,
+  advanceAxialSpin,
   advanceSmoothAngleLinear,
   advanceSmoothLinear,
   clampDeltaTime,
   damp,
+  dialTarget,
   dirToYawPitch,
   flightEase,
   getModeVisualTargets,
   getTransitionDuration,
   MAX_FRAME_DELTA_SECONDS,
   negativeAngleDelta,
+  nextFrameDeadline,
+  normalizedTide,
   phaseWeight,
   pointToSegmentDistanceXZ,
   positiveAngleDelta,
@@ -46,6 +51,58 @@ const SETTLED_BASE: SceneValueAnimationState = {
   epochYearsError: 0,
   sunYearPosError: 0,
 };
+
+describe("date scene motion", () => {
+  it("follows signed input through complete month and lunar cycles", () => {
+    const start = computeAstroState("2024-02-29");
+    const end = computeAstroState("2024-02-01");
+    const orbit = start.solar.earthHeliocentricLongitudeRad;
+    expect(dialTarget(orbit, orbit, -24, 12)).toBeCloseTo(orbit - 2 * TWO_PI, 9);
+    const age = start.lunar.synodicAgeDays;
+    const wrapped = dialTarget(age, end.lunar.synodicAgeDays, 1, 29, SYNODIC_MONTH_DAYS);
+    const back = dialTarget(age, end.lunar.synodicAgeDays, -28, 29, SYNODIC_MONTH_DAYS);
+    expect(wrapped - back).toBeCloseTo(SYNODIC_MONTH_DAYS, 9);
+    expect(Math.abs(wrapped - age)).toBeLessThan(4);
+  });
+
+  it("limits visible axial spin after a large swipe and lands at the exact angle", () => {
+    for (const direction of [-1, 1]) {
+      const target = direction * 15.3 * TWO_PI;
+      let angle = 0;
+      for (let i = 0; i < 180; i++) {
+        const next = advanceAxialSpin(angle, target, 1 / 60);
+        const step = shortestAngleDelta(angle, next) * direction;
+        expect(step).toBeGreaterThanOrEqual(-1e-10);
+        expect(step).toBeLessThan(0.3);
+        angle = next;
+      }
+      expect(angle).toBeCloseTo(target, 7);
+    }
+  });
+
+  it("uses water level independently of the spring/neap envelope", () => {
+    const state = computeAstroState("2024-04-08");
+    const levels = [-1, 0, 1].map((waterLevel) =>
+      normalizedTide({ ...state, tidal: { ...state.tidal, waterLevel } }),
+    );
+    expect(levels).toEqual([0, 0.5, 1]);
+  });
+
+  it("paces ambient frames on standard and high refresh displays without catch-up bursts", () => {
+    for (const hz of [60, 90, 120, 144]) {
+      let deadline = 0;
+      let paints = 0;
+      for (let frame = 0; frame < hz; frame++) {
+        const time = (1000 * frame) / hz;
+        if (time < deadline - 1) continue;
+        deadline = nextFrameDeadline(time, deadline, false);
+        paints++;
+      }
+      expect(paints).toBe(30);
+      expect(nextFrameDeadline(6000, deadline, false)).toBeGreaterThan(6010);
+    }
+  });
+});
 
 describe("isSceneValueAnimating", () => {
   it("never reports animating in idle mode", () => {

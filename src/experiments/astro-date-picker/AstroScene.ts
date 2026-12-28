@@ -12,6 +12,7 @@ import {
   addDateSegment,
   computeAstroState,
   computeLunarSunDirectionObserver,
+  daysInMonth,
   formatIsoDate,
   GALACTIC_ECLIPTIC_BASIS,
   SYNODIC_MONTH_DAYS,
@@ -49,11 +50,13 @@ import {
 } from "./sceneGeometry";
 import {
   type AstroFocusMode,
+  advanceAxialSpin,
   advanceSmoothAngleLinear,
   advanceSmoothLinear,
   clampDeltaTime,
   computeMoonRelAngle,
   damp,
+  dialTarget,
   dirToYawPitch,
   type FlightSpace,
   flightEase,
@@ -62,6 +65,8 @@ import {
   isSceneModeInteractive,
   isSceneValueAnimating,
   negativeAngleDelta,
+  nextFrameDeadline,
+  normalizedTide,
   phaseWeight,
   pointToSegmentDistanceXZ,
   positiveAngleDelta,
@@ -307,6 +312,12 @@ export class AstroSceneRenderer {
   private disposed = false;
   private rafId: number | null = null;
   private lastTime = 0;
+  private ambientDeadline = 0;
+  private settleUntil = 0;
+  private viewportWidth = 0;
+  private viewportHeight = 0;
+  private yearDragging = false;
+  private dragYearFraction = 0;
   private elapsed = 0;
 
   private readonly camPos = new THREE.Vector3();
@@ -505,8 +516,8 @@ export class AstroSceneRenderer {
     this.smoothMoonEarthshine = initialState.lunar.earthshine;
     this.smoothMoonScale = initialState.lunar.apparentScale;
 
-    this.smoothTideLevel = initialState.tidal.springNeapIndex;
-    this.smoothWetTideMemory = initialState.tidal.springNeapIndex;
+    this.smoothTideLevel = normalizedTide(initialState);
+    this.smoothWetTideMemory = normalizedTide(initialState);
     this.smoothSwellEnergy = initialState.tidal.swellEnergy;
 
     this.smoothEpochYears = initialState.galactic.epochYearsSinceJ2000;
@@ -856,8 +867,8 @@ export class AstroSceneRenderer {
     const oceanGeo = createCoastalGeometry(collector);
     this.oceanUniforms = {
       uTime: { value: 0 },
-      uTideLevel: { value: initialState.tidal.springNeapIndex },
-      uWetTideMemory: { value: initialState.tidal.springNeapIndex },
+      uTideLevel: { value: normalizedTide(initialState) },
+      uWetTideMemory: { value: normalizedTide(initialState) },
       uSwellEnergy: { value: initialState.tidal.swellEnergy },
       uMoonDir: { value: DAY_MOON_DIR.clone() },
       uLocalCamPos: { value: DAY_CAM_LOCAL_POS.clone() },
@@ -918,7 +929,7 @@ export class AstroSceneRenderer {
 
   private tryFinalizeAssetsReady() {
     if (this.disposed || this.assetsReady || !this.started || !this.texturesSettled) return;
-    if (!this.contextLost) {
+    if (!this.contextLost && this.active && this.pageVisible) {
       this.renderer.compile(this.scene, this.camera);
       this.renderSingleFrame();
     }
@@ -930,13 +941,20 @@ export class AstroSceneRenderer {
   resize(width: number, height: number) {
     if (this.disposed || this.contextLost || width <= 0 || height <= 0) return;
     const dpr = getCappedPixelRatio();
-    this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(width, height, false);
+    if (
+      this.viewportWidth === width &&
+      this.viewportHeight === height &&
+      this.renderer.getPixelRatio() === dpr
+    )
+      return;
+    this.viewportWidth = width;
+    this.viewportHeight = height;
+    this.renderer.setDrawingBufferSize(width, height, dpr);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.starUniforms.uPixelRatio.value = dpr;
     this.galacticDustUniforms.uPixelRatio.value = dpr;
-    this.renderSingleFrame();
+    if (this.assetsReady) this.renderSingleFrame();
   }
 
   private getNeighborMonthIso(deltaMonths: number): string {
@@ -1017,35 +1035,52 @@ export class AstroSceneRenderer {
     this.prevDayLibLon = prevState.lunar.librationLonRad;
     this.nextDayLibLat = nextState.lunar.librationLatRad;
     this.prevDayLibLat = prevState.lunar.librationLatRad;
-    this.nextDayTide = nextState.tidal.springNeapIndex;
-    this.prevDayTide = prevState.tidal.springNeapIndex;
+    this.nextDayTide = normalizedTide(nextState);
+    this.prevDayTide = normalizedTide(prevState);
     this.nextDaySwell = nextState.tidal.swellEnergy;
     this.prevDaySwell = prevState.tidal.swellEnergy;
   }
 
-  setMonthDragState(dragging: boolean, fraction: number, anchorDay?: number | null) {
-    this.monthDragging = dragging;
-    this.dragMonthFraction = THREE.MathUtils.clamp(fraction, -1, 1);
-    const nextAnchor = dragging ? (anchorDay ?? this.monthDragAnchorDay) : null;
+  setDrag(
+    unit: Exclude<AstroFocusMode, "idle"> | null,
+    fraction = 0,
+    anchorDay: number | null = null,
+  ) {
+    if (!this.shouldRunLoop()) return;
+    this.monthDragging = unit === "month";
+    this.dayDragging = unit === "day";
+    this.yearDragging = unit === "year";
+    this.dragMonthFraction = this.monthDragging ? fraction : 0;
+    this.dragDayFraction = this.dayDragging ? fraction : 0;
+    this.dragYearFraction = this.yearDragging ? fraction : 0;
+    const nextAnchor = this.monthDragging ? anchorDay : null;
     if (nextAnchor !== this.monthDragAnchorDay) {
       this.monthDragAnchorDay = nextAnchor;
       this.updateMonthNeighbors();
     }
+    if (!unit) this.settleUntil = performance.now() + 550;
   }
 
-  setDayDragState(dragging: boolean, fraction: number) {
-    this.dayDragging = dragging;
-    this.dragDayFraction = THREE.MathUtils.clamp(fraction, -1, 1);
-  }
-
-  setState(next: AstroState) {
-    if (next.isoDate === this.astroState.isoDate) return;
+  setDate(iso: string, unit?: AstroFocusMode, steps = 0) {
+    const sameDate = iso === this.astroState.isoDate;
+    if (sameDate && (!steps || !this.shouldRunLoop())) return;
+    const next = sameDate ? this.astroState : computeAstroState(iso);
+    this.settleUntil = performance.now() + 650;
 
     const prevState = this.astroState;
     const rawDeltaDays = next.solar.julianDay - prevState.solar.julianDay;
     this.astroState = next;
 
-    if (next.isoDate === this.nextMonthIso) {
+    if (unit === "month") {
+      this.targetOrbitAngle = dialTarget(
+        this.targetOrbitAngle,
+        next.solar.earthHeliocentricLongitudeRad,
+        steps,
+        12,
+      );
+      this.targetSpinAngle =
+        dialTarget(this.targetSpinAngle, next.solar.gmstRad, steps, 12) + steps * TWO_PI;
+    } else if (next.isoDate === this.nextMonthIso) {
       // Exact step forward +1 month: matches dragMonthFraction = +1.0 with zero discontinuity
       this.targetOrbitAngle += this.nextOrbitDelta;
       this.targetSpinAngle += this.nextSpinDelta;
@@ -1082,7 +1117,22 @@ export class AstroSceneRenderer {
     }
 
     // Continuous unwrapped lunar phase & synodic guide age for seamless 1:1 Day scrubbing
-    if (next.isoDate === this.nextDayIso) {
+    if (unit === "day") {
+      const divisions = daysInMonth(next.date.year, next.date.month);
+      this.targetDayElong = dialTarget(
+        this.targetDayElong,
+        next.lunar.elongationRad,
+        steps,
+        divisions,
+      );
+      this.targetDayAge = dialTarget(
+        this.targetDayAge,
+        next.lunar.synodicAgeDays,
+        steps,
+        divisions,
+        SYNODIC_MONTH_DAYS,
+      );
+    } else if (next.isoDate === this.nextDayIso) {
       this.targetDayElong += this.nextDayElongDelta;
       this.targetDayAge += this.nextDayAgeDelta;
     } else if (next.isoDate === this.prevDayIso) {
@@ -1095,8 +1145,10 @@ export class AstroSceneRenderer {
         shortestCycleDelta(this.smoothDayAge, next.lunar.synodicAgeDays, SYNODIC_MONTH_DAYS);
     }
 
-    this.updateMonthNeighbors();
-    this.updateDayNeighbors();
+    if (!sameDate) {
+      this.updateMonthNeighbors();
+      this.updateDayNeighbors();
+    }
 
     if (!this.shouldRunLoop()) {
       if (this.pendingMode !== null) {
@@ -1330,7 +1382,9 @@ export class AstroSceneRenderer {
       dayElongError: Math.abs(this.targetDayElong + dayElongOffset - this.smoothMoonElong),
       dayAgeError: Math.abs(this.targetDayAge + dayAgeOffset - this.smoothDayAge),
       epochYearsError: Math.abs(
-        this.astroState.galactic.epochYearsSinceJ2000 - this.smoothEpochYears,
+        this.astroState.galactic.epochYearsSinceJ2000 +
+          this.dragYearFraction -
+          this.smoothEpochYears,
       ),
       sunYearPosError: this.sunGroup.position.distanceTo(this.sunYearWorldPos),
     });
@@ -1357,15 +1411,7 @@ export class AstroSceneRenderer {
   }
 
   private syncSceneInteractive() {
-    const next =
-      this.mode !== "idle" &&
-      isSceneModeInteractive(
-        this.mode,
-        this.mode,
-        this.pendingMode,
-        this.flight.active,
-        this.getFlightProgress(),
-      );
+    const next = this.mode !== "idle" && this.isModeInteractive(this.mode);
     if (next !== this.sceneInteractive) {
       this.sceneInteractive = next;
       this.onSceneInteractiveChange?.(next);
@@ -1397,6 +1443,10 @@ export class AstroSceneRenderer {
     const prevMode = this.mode;
     this.mode = mode;
 
+    if (mode !== "year") {
+      this.yearDragging = false;
+      this.dragYearFraction = 0;
+    }
     if (mode !== "month") {
       this.monthDragging = false;
       this.dragMonthFraction = 0;
@@ -1410,7 +1460,7 @@ export class AstroSceneRenderer {
       this.dragDayFraction = 0;
     } else if (this.wOcean < 0.01) {
       // Entering Day mode while ocean is hidden: align immediately to the current date's tidal level
-      this.smoothTideLevel = this.astroState.tidal.springNeapIndex;
+      this.smoothTideLevel = normalizedTide(this.astroState);
       this.smoothWetTideMemory = this.smoothTideLevel;
       this.smoothSwellEnergy = this.astroState.tidal.swellEnergy;
       this.tideVelocity = 0;
@@ -1481,13 +1531,19 @@ export class AstroSceneRenderer {
   }
 
   setActive(active: boolean) {
+    if (this.active === active) return;
+    if (!active) this.setDrag(null);
     this.active = active;
     this.syncLoopState();
+    if (active && this.reducedMotion) this.renderSingleFrame();
   }
 
   setPageVisible(visible: boolean) {
+    if (this.pageVisible === visible) return;
+    if (!visible) this.setDrag(null);
     this.pageVisible = visible;
     this.syncLoopState();
+    if (visible && this.reducedMotion) this.renderSingleFrame();
   }
 
   start() {
@@ -1525,6 +1581,8 @@ export class AstroSceneRenderer {
     }
     this.dayDragging = false;
     this.dragDayFraction = 0;
+    this.yearDragging = false;
+    this.dragYearFraction = 0;
 
     this.targetOrbitAngle = this.astroState.solar.earthHeliocentricLongitudeRad;
     this.smoothOrbitAngle = this.targetOrbitAngle;
@@ -1551,7 +1609,7 @@ export class AstroSceneRenderer {
     this.smoothMoonEarthshine = this.astroState.lunar.earthshine;
     this.smoothMoonScale = this.astroState.lunar.apparentScale;
 
-    this.smoothTideLevel = this.astroState.tidal.springNeapIndex;
+    this.smoothTideLevel = normalizedTide(this.astroState);
     this.smoothWetTideMemory = this.smoothTideLevel;
     this.smoothSwellEnergy = this.astroState.tidal.swellEnergy;
     this.tideVelocity = 0;
@@ -1924,10 +1982,10 @@ export class AstroSceneRenderer {
     this.orbitalMoonMaterial.depthWrite = this.wOrbitalMoon > 0.98;
     this.orbitalMoonGroup.visible = this.wOrbitalMoon > 0.005;
 
-    this.sunUniforms.uTime.value = this.elapsed;
+    this.sunUniforms.uTime.value = this.reducedMotion ? 0 : this.elapsed;
     this.sunUniforms.uOpacity.value = this.wSun;
     this.sunMaterial.depthWrite = this.wSun > 0.98;
-    this.sunCoronaUniforms.uTime.value = this.elapsed;
+    this.sunCoronaUniforms.uTime.value = this.sunUniforms.uTime.value;
     this.sunCoronaUniforms.uOpacity.value = this.wSun;
     this.sunGroup.visible = this.wSun > 0.005;
 
@@ -1993,14 +2051,22 @@ export class AstroSceneRenderer {
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camTarget);
     this.skyGroup.position.copy(this.camera.position);
-    this.sunCoronaMesh.quaternion.copy(this.camera.quaternion);
+    if (this.sunGroup.visible) this.sunCoronaMesh.lookAt(this.camera.position);
     // Cancel dayStageGroup's Y-yaw so moonHaloMesh stays strictly camera-facing in world space
     this.tmpQuat.setFromAxisAngle(UP_AXIS, -this.dayYaw);
     this.moonHaloMesh.quaternion.multiplyQuaternions(this.tmpQuat, this.camera.quaternion);
   }
 
   private renderSingleFrame() {
-    if (this.disposed || this.contextLost || !this.texturesSettled) return;
+    if (
+      !this.started ||
+      !this.active ||
+      !this.pageVisible ||
+      this.disposed ||
+      this.contextLost ||
+      !this.texturesSettled
+    )
+      return;
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -2010,13 +2076,25 @@ export class AstroSceneRenderer {
       return;
     }
 
+    const interacting =
+      this.flight.active ||
+      this.monthDragging ||
+      this.dayDragging ||
+      this.yearDragging ||
+      now < this.settleUntil ||
+      this.isCurrentValueAnimating();
+    if (!interacting && now < this.ambientDeadline - 1) {
+      this.rafId = requestAnimationFrame(this.loop);
+      return;
+    }
+    this.ambientDeadline = nextFrameDeadline(now, this.ambientDeadline, interacting);
     const dt = clampDeltaTime(now, this.lastTime);
     this.lastTime = now;
     this.elapsed += dt;
 
-    const orbitLambda = this.monthDragging ? 12.5 : 6.5;
-    const dayLambda = this.dayDragging ? 18.0 : 9.5;
-    const astroLambda = 7.5;
+    const orbitLambda = this.monthDragging ? 28 : 8;
+    const dayLambda = this.dayDragging ? 32 : 11;
+    const astroLambda = this.yearDragging ? 26 : 8;
     const settleLambda = 6.0;
 
     const dragFraction = this.dragMonthFraction;
@@ -2029,8 +2107,7 @@ export class AstroSceneRenderer {
 
     this.smoothOrbitAngle = damp(this.smoothOrbitAngle, effectiveOrbitTarget, orbitLambda, dt);
 
-    // Keep Earth's axial spin locked to the same damper as Earth's orbit
-    this.smoothSpinAngle = damp(this.smoothSpinAngle, effectiveSpinTarget, orbitLambda, dt);
+    this.smoothSpinAngle = advanceAxialSpin(this.smoothSpinAngle, effectiveSpinTarget, dt);
 
     // Steady, velocity-ramped lunar catch-up relative to Earth while co-orbiting the Sun with Earth
     const baseMoonRel = computeMoonRelAngle(this.astroState);
@@ -2199,12 +2276,8 @@ export class AstroSceneRenderer {
     // Continuous sub-day tidal target with steady, constant-speed shoreline drift (zero jerk/debounce snap)
     const targetTideLevel =
       dayFraction >= 0
-        ? THREE.MathUtils.lerp(this.astroState.tidal.springNeapIndex, this.nextDayTide, dayFraction)
-        : THREE.MathUtils.lerp(
-            this.astroState.tidal.springNeapIndex,
-            this.prevDayTide,
-            -dayFraction,
-          );
+        ? THREE.MathUtils.lerp(normalizedTide(this.astroState), this.nextDayTide, dayFraction)
+        : THREE.MathUtils.lerp(normalizedTide(this.astroState), this.prevDayTide, -dayFraction);
     const targetSwellEnergy =
       dayFraction >= 0
         ? THREE.MathUtils.lerp(this.astroState.tidal.swellEnergy, this.nextDaySwell, dayFraction)
@@ -2222,7 +2295,7 @@ export class AstroSceneRenderer {
     this.smoothTideLevel = nextTide;
     this.tideVelocity = nextTideVel;
 
-    // Keep swell energy (range 0.25..1.0 = 0.75 * springNeapIndex) paced in exact lockstep with tide
+    // Swell follows the spring/neap envelope independently of the instantaneous water level.
     const [nextSwell, nextSwellVel] = advanceSmoothLinear(
       this.smoothSwellEnergy,
       targetSwellEnergy,
@@ -2244,7 +2317,7 @@ export class AstroSceneRenderer {
 
     this.smoothEpochYears = damp(
       this.smoothEpochYears,
-      this.astroState.galactic.epochYearsSinceJ2000,
+      this.astroState.galactic.epochYearsSinceJ2000 + this.dragYearFraction,
       astroLambda,
       dt,
     );

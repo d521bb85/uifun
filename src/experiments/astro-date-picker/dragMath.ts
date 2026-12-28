@@ -1,4 +1,4 @@
-import { addDateSegment, parseIsoDate } from "./astronomy";
+import { addDateSegment, daysInMonth, parseIsoDate } from "./astronomy";
 
 export type EditableDateUnit = "year" | "month" | "day";
 
@@ -7,8 +7,8 @@ export const TOUCH_DRAG_THRESHOLD_PX = 8;
 export const DEFAULT_CARD_WIDTH_PX = 460;
 export const MONTHS_PER_CARD_WIDTH = 24;
 export const DAYS_PER_CARD_WIDTH = 30;
-export const MONTH_SNAP_THRESHOLD = 1;
-export const DAY_SNAP_THRESHOLD = 1;
+// A 20% hysteresis band around each half-step keeps the digits stable under finger jitter.
+const SNAP_THRESHOLD = 0.6;
 
 export type DragIntent = "pending" | "drag" | "cancel";
 
@@ -80,14 +80,15 @@ export function computeSnappedSteps(
   if (!Number.isFinite(rawSteps) || !Number.isFinite(threshold) || threshold <= 0) {
     return currentSteps;
   }
-  let next = currentSteps;
-  while (rawSteps - next >= threshold) {
-    next += 1;
-  }
-  while (next - rawSteps >= threshold) {
-    next -= 1;
-  }
-  return next;
+  const delta = rawSteps - currentSteps;
+  if (Math.abs(delta) < threshold) return currentSteps;
+  const steps = currentSteps + Math.sign(delta) * (Math.floor(Math.abs(delta) - threshold) + 1);
+  return Number.isSafeInteger(steps) ? steps : currentSteps;
+}
+
+export function getDragOrigin(startX: number, dx: number, pointerType: string): number {
+  const threshold = pointerType === "touch" ? TOUCH_DRAG_THRESHOLD_PX : DRAG_THRESHOLD_PX;
+  return startX + Math.sign(dx) * threshold;
 }
 
 export interface DragStepInput {
@@ -103,88 +104,57 @@ export interface DragStepInput {
 export interface DragStepResult {
   nextSteps: number;
   nextIso: string;
-  /** Intermediate adjacent ISO dates to step WebGL state through for continuous month/day deltas. */
-  stepIsos: string[];
-  /** Sub-step visual fraction in [-1, 1] for continuous month/day interpolation. */
+  // Whole turns still move the scene when the displayed date is unchanged.
+  deltaSteps: number;
   fraction: number;
-  /** True when clamping at min/max prevented movement in the dragged direction. */
   clampedAtBoundary: boolean;
 }
 
 export function computeDragStepTransition(input: DragStepInput): DragStepResult {
   const { baseIso, currentIso, unit, appliedSteps, rawSteps, min, max } = input;
-
-  const targetSteps =
-    unit === "month"
-      ? computeSnappedSteps(rawSteps, appliedSteps, MONTH_SNAP_THRESHOLD)
-      : unit === "day"
-        ? computeSnappedSteps(rawSteps, appliedSteps, DAY_SNAP_THRESHOLD)
-        : Math.trunc(rawSteps);
-
+  const target = computeSnappedSteps(rawSteps, appliedSteps, SNAP_THRESHOLD);
+  const base = parseIsoDate(baseIso);
+  const dateAt = (steps: number) => addDateSegment(baseIso, unit, steps, min, max);
   let nextSteps = appliedSteps;
   let nextIso = currentIso;
-  const stepIsos: string[] = [];
-  let clampedAtBoundary = false;
 
-  if (targetSteps !== appliedSteps) {
-    if (unit === "month" || unit === "day") {
-      const stepDir = Math.sign(targetSteps - appliedSteps);
-      let cursor = appliedSteps;
-      let cursorIso = currentIso;
-      while (cursor !== targetSteps) {
-        const candidateStep = cursor + stepDir;
-        const candidateIso = addDateSegment(baseIso, unit, candidateStep, min, max);
-        if (candidateIso === cursorIso) {
-          clampedAtBoundary = true;
-          break;
-        }
-        cursor = candidateStep;
-        cursorIso = candidateIso;
-        if (parseIsoDate(candidateIso)) {
-          stepIsos.push(candidateIso);
-        }
-      }
-      nextSteps = cursor;
-      nextIso = cursorIso;
+  if (base && target !== appliedSteps) {
+    if (unit === "year") {
+      // A large first movement can cross the limit before we receive a second pointer event.
+      const candidate = dateAt(target);
+      nextSteps = Number(candidate.slice(0, 4)) - base.year;
+      if (nextSteps !== appliedSteps) nextIso = candidate;
     } else {
-      const candidateIso = addDateSegment(baseIso, unit, targetSteps, min, max);
-      if (candidateIso === currentIso) {
-        clampedAtBoundary = true;
-      } else {
-        nextSteps = targetSteps;
-        nextIso = candidateIso;
-        if (parseIsoDate(candidateIso)) {
-          stepIsos.push(candidateIso);
-        }
+      // Check for a min/max stop at most once around the dial. Further turns repeat
+      // exactly, so the renderer only needs the final date and the signed distance.
+      const period = unit === "month" ? 12 : daysInMonth(base.year, base.month);
+      const direction = Math.sign(target - appliedSteps);
+      for (let i = 0; i < period && nextSteps !== target; i++) {
+        const candidate = dateAt(nextSteps + direction);
+        if (candidate === nextIso) break;
+        nextSteps += direction;
+        nextIso = candidate;
+      }
+      if (Math.abs(nextSteps - appliedSteps) === period) {
+        nextSteps = target;
+        nextIso = dateAt(target);
       }
     }
   }
 
-  let fraction = 0;
-  if (unit === "month" || unit === "day") {
-    fraction = Math.max(-1, Math.min(1, rawSteps - nextSteps));
-    if (clampedAtBoundary) {
-      fraction = 0;
-    } else if (fraction > 0) {
-      const peekNext = addDateSegment(baseIso, unit, nextSteps + 1, min, max);
-      if (peekNext === nextIso) {
-        fraction = 0;
-        clampedAtBoundary = true;
-      }
-    } else if (fraction < 0) {
-      const peekPrev = addDateSegment(baseIso, unit, nextSteps - 1, min, max);
-      if (peekPrev === nextIso) {
-        fraction = 0;
-        clampedAtBoundary = true;
-      }
-    }
-  }
+  const remainder = Number.isFinite(rawSteps) ? Math.max(-1, Math.min(1, rawSteps - nextSteps)) : 0;
+  const clampedAtBoundary =
+    nextSteps !== target ||
+    (remainder !== 0 &&
+      (unit === "year"
+        ? dateAt(nextSteps + Math.sign(remainder)).slice(0, 4) === nextIso.slice(0, 4)
+        : dateAt(nextSteps + Math.sign(remainder)) === nextIso));
 
   return {
     nextSteps,
     nextIso,
-    stepIsos,
-    fraction,
+    deltaSteps: nextSteps - appliedSteps,
+    fraction: clampedAtBoundary ? 0 : remainder,
     clampedAtBoundary,
   };
 }

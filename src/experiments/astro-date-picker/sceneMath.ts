@@ -45,6 +45,43 @@ export function clampDeltaTime(nowMs: number, lastTimeMs: number): number {
   return THREE.MathUtils.clamp((nowMs - lastTimeMs) / 1000, 0, MAX_FRAME_DELTA_SECONDS);
 }
 
+// Use the distance travelled to pick the correct revolution, then land on the
+// exact astronomical position. No ephemeris calculation is needed for skipped dates.
+export function dialTarget(
+  current: number,
+  next: number,
+  steps: number,
+  divisions: number,
+  period = TWO_PI,
+): number {
+  const reference = current + (steps / divisions) * period;
+  return reference + shortestCycleDelta(reference, next, period);
+}
+
+export function advanceAxialSpin(current: number, target: number, dt: number): number {
+  // Skip complete turns after a fast swipe. Cap angular speed so continents
+  // cannot appear to spin backwards between frames.
+  const error = target - current;
+  const skipped = Math.max(0, Math.floor(Math.abs(error) / TWO_PI - 0.5));
+  const aligned = current + Math.sign(error) * skipped * TWO_PI;
+  const limit = 2.75 * TWO_PI * dt;
+  return aligned + THREE.MathUtils.clamp(damp(aligned, target, 10, dt) - aligned, -limit, limit);
+}
+
+export function normalizedTide(state: AstroState): number {
+  // The shoreline shader expects 0..1. Tidal range alone has no high/low phase.
+  return (1 + state.tidal.waterLevel) * 0.5;
+}
+
+const AMBIENT_INTERVAL_MS = 1000 / 30;
+
+export function nextFrameDeadline(now: number, deadline: number, interacting: boolean): number {
+  if (interacting) return now + AMBIENT_INTERVAL_MS;
+  // Carry fractional frame time between refreshes (e.g. 90 or 144 Hz) without
+  // trying to replay missed frames after the page or stage becomes visible.
+  return Math.max(deadline + AMBIENT_INTERVAL_MS, now + AMBIENT_INTERVAL_MS / 2);
+}
+
 export function isSceneModeInteractive(
   currentMode: AstroFocusMode,
   targetMode: AstroFocusMode,

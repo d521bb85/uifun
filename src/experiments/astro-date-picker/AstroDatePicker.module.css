@@ -51,7 +51,7 @@
 }
 
 .card[data-scene-ready]:not([data-disabled]):active,
-.card[data-scene-ready]:not([data-disabled])[data-dragging] {
+.card:not([data-disabled])[data-dragging] {
   cursor: grabbing;
 }
 
@@ -71,7 +71,7 @@
   opacity: 0;
 }
 
-/* Subtle edge vignettes guarantee crisp >=4.5:1 contrast for white label and date over bright space features */
+/* Keep the date readable as moonlight moves across the water. */
 .scrim {
   position: absolute;
   inset: 0;
@@ -79,7 +79,12 @@
   pointer-events: none;
   background:
     radial-gradient(ellipse 52% 40% at 0% 0%, rgba(2, 4, 10, 0.52) 0%, rgba(2, 4, 10, 0) 100%),
-    radial-gradient(ellipse 64% 44% at 100% 100%, rgba(2, 4, 10, 0.64) 0%, rgba(2, 4, 10, 0) 100%);
+    radial-gradient(
+      ellipse 56% 37% at 83% 99%,
+      rgba(2, 4, 10, 0.82) 0%,
+      rgba(2, 4, 10, 0.62) 38%,
+      rgba(2, 4, 10, 0) 100%
+    );
 }
 
 .label {
@@ -155,6 +160,10 @@
   border: 0;
 }
 
+.segment:focus-visible {
+  box-shadow: 0 2px 0 -0.5px rgba(255, 255, 255, 0.82);
+}
+
 .segment::placeholder {
   color: inherit;
   opacity: 0.75;
@@ -200,7 +209,7 @@
 
 .card[data-focus-mode]:not([data-focus-mode="idle"]) .segment,
 .card[data-focus-mode]:not([data-focus-mode="idle"]) .literal {
-  color: rgba(255, 255, 255, 0.4);
+  color: rgba(255, 255, 255, 0.64);
 }
 
 .card[data-focus-mode="year"] .segment[data-type="year"],

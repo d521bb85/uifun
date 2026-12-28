@@ -10,7 +10,6 @@ import {
   type PointerEvent,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -25,6 +24,7 @@ import {
   computeDragStepTransition,
   DEFAULT_CARD_WIDTH_PX,
   type EditableDateUnit,
+  getDragOrigin,
   getStepPxForUnit,
   isEditableUnit,
   resolveTouchEndBehavior,
@@ -58,7 +58,6 @@ interface ActiveDragState {
   startY: number;
   originX: number;
   stepPx: number;
-  initialFraction: number;
   appliedSteps: number;
   baseIso: string;
   anchorDay: number | null;
@@ -110,8 +109,6 @@ export function AstroDatePicker({
   const lastInputSourceRef = useRef<"keyboard" | "pointer">("pointer");
   const activeIsoRef = useRef(activeIso);
   const stageActiveRef = useRef(stageActive);
-  const monthFractionRef = useRef(0);
-  const dayFractionRef = useRef(0);
   const dragRef = useRef<ActiveDragState | null>(null);
   const touchSessionRef = useRef<TouchSessionState | null>(null);
 
@@ -133,10 +130,6 @@ export function AstroDatePicker({
     stageActiveRef.current = stageActive;
   }, [stageActive]);
 
-  const astroState = useMemo(() => computeAstroState(activeIso), [activeIso]);
-  const astroStateRef = useRef(astroState);
-  astroStateRef.current = astroState;
-
   useEffect(() => {
     void preloadAstroAssets();
     const sceneModulePromise = preloadAstroScene();
@@ -155,14 +148,14 @@ export function AstroDatePicker({
 
     const syncCardSize = () => {
       if (!currentScene) return;
-      const rect = card.getBoundingClientRect();
+      const rect = canvas.getBoundingClientRect();
       currentScene.resize(rect.width || DEFAULT_CARD_WIDTH_PX, rect.height || 290);
     };
 
     const mountScene = () => {
       if (unmounted || !SceneRendererCtor) return;
       currentScene?.dispose();
-      currentScene = SceneRendererCtor.create(canvas, astroStateRef.current);
+      currentScene = SceneRendererCtor.create(canvas, computeAstroState(activeIsoRef.current));
       rendererRef.current = currentScene;
 
       if (!currentScene) {
@@ -233,7 +226,8 @@ export function AstroDatePicker({
             }
           })
         : null;
-    resizeObserver?.observe(card);
+    // The canvas spans the padding as well as the content of the card.
+    resizeObserver?.observe(canvas);
 
     return () => {
       unmounted = true;
@@ -269,16 +263,10 @@ export function AstroDatePicker({
   }, [assetsReady]);
 
   useEffect(() => {
-    rendererRef.current?.setState(astroState);
-  }, [astroState]);
+    rendererRef.current?.setDate(activeIso);
+  }, [activeIso]);
 
   useEffect(() => {
-    if (focusMode !== "month") {
-      monthFractionRef.current = 0;
-    }
-    if (focusMode !== "day") {
-      dayFractionRef.current = 0;
-    }
     rendererRef.current?.setMode(focusMode, {
       deferUntilValueSettled: lastInputSourceRef.current === "keyboard",
     });
@@ -301,17 +289,7 @@ export function AstroDatePicker({
       }
       setDragging(false);
     }
-    if (drag.unit === "month") {
-      // Leave Earth right where the user released; normalize only when leaving month mode (e.g. back to Hero)
-      rendererRef.current?.setMonthDragState(false, monthFractionRef.current, null);
-    } else {
-      monthFractionRef.current = 0;
-      rendererRef.current?.setMonthDragState(false, 0, null);
-    }
-    if (drag.unit === "day") {
-      dayFractionRef.current = 0;
-      rendererRef.current?.setDayDragState(false, 0);
-    }
+    if (drag.active) rendererRef.current?.setDrag(null);
     dragRef.current = null;
   }, []);
 
@@ -332,16 +310,6 @@ export function AstroDatePicker({
     onValueChange?.(next, details);
     if (details.canceled) return;
     if (next && parseIsoDate(next)) {
-      if (!dragRef.current?.active) {
-        if (monthFractionRef.current !== 0) {
-          monthFractionRef.current = 0;
-          rendererRef.current?.setMonthDragState(false, 0, null);
-        }
-        if (dayFractionRef.current !== 0) {
-          dayFractionRef.current = 0;
-          rendererRef.current?.setDayDragState(false, 0);
-        }
-      }
       if (!isControlled) {
         setLastValidIso(next);
       }
@@ -391,6 +359,7 @@ export function AstroDatePicker({
   };
 
   const markKeyboardInput = () => {
+    endActiveDrag();
     lastInputSourceRef.current = "keyboard";
   };
 
@@ -491,10 +460,10 @@ export function AstroDatePicker({
   }, [focusUnitWithoutScroll]);
 
   useEffect(() => {
-    if (!sceneInteractive && dragRef.current) {
+    if (!stageActive && dragRef.current) {
       endActiveDrag();
     }
-  }, [sceneInteractive, endActiveDrag]);
+  }, [stageActive, endActiveDrag]);
 
   const isFocusedInside = () =>
     Boolean(document.activeElement && cardRef.current?.contains(document.activeElement));
@@ -547,10 +516,6 @@ export function AstroDatePicker({
     }
 
     const renderer = rendererRef.current;
-    const canDrag = renderer
-      ? renderer.isModeInteractive(activeUnit)
-      : focusModeRef.current === activeUnit;
-
     if (!isDateInput) {
       if (isTouch) {
         // Defer unfocused touch focus() to click so iOS Safari opens the virtual keyboard;
@@ -569,7 +534,7 @@ export function AstroDatePicker({
       renderer?.setMode(activeUnit);
     }
 
-    if (readOnly || !canDrag) return;
+    if (readOnly || !stageActive) return;
 
     const cardWidth = cardRef.current?.getBoundingClientRect().width || DEFAULT_CARD_WIDTH_PX;
     const stepPx = getStepPxForUnit(activeUnit, cardWidth);
@@ -582,12 +547,6 @@ export function AstroDatePicker({
       startY: event.clientY,
       originX: event.clientX,
       stepPx,
-      initialFraction:
-        activeUnit === "month"
-          ? monthFractionRef.current
-          : activeUnit === "day"
-            ? dayFractionRef.current
-            : 0,
       appliedSteps: 0,
       baseIso,
       anchorDay: parseIsoDate(baseIso)?.day ?? null,
@@ -600,11 +559,6 @@ export function AstroDatePicker({
   const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-
-    if (rendererRef.current && !rendererRef.current.isModeInteractive(drag.unit)) {
-      endActiveDrag();
-      return;
-    }
 
     // Catch releases that happened outside an iframe or browser window
     if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
@@ -627,8 +581,8 @@ export function AstroDatePicker({
       if (touchSessionRef.current) {
         touchSessionRef.current.didDrag = true;
       }
-      // Anchor drag origin here so the first active frame starts smoothly at 0px without a threshold jump
-      drag.originX = event.clientX;
+      // A coalesced move may already span several dates. Only consume the tap threshold.
+      drag.originX = getDragOrigin(drag.startX, event.clientX - drag.startX, drag.pointerType);
       setDragging(true);
       try {
         event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -639,13 +593,10 @@ export function AstroDatePicker({
         setFocusMode(drag.unit);
         focusUnitWithoutScroll(drag.unit);
       }
-      if (drag.unit === "month") {
-        rendererRef.current?.setMonthDragState(true, monthFractionRef.current, drag.anchorDay);
-      }
+      rendererRef.current?.setMode(drag.unit);
     }
 
-    const dx = event.clientX - drag.originX;
-    const rawSteps = drag.initialFraction + dx / drag.stepPx;
+    const rawSteps = (event.clientX - drag.originX) / drag.stepPx;
     const transition = computeDragStepTransition({
       baseIso: drag.baseIso,
       currentIso: drag.currentIso,
@@ -656,34 +607,23 @@ export function AstroDatePicker({
       max,
     });
 
-    if (transition.nextSteps !== drag.appliedSteps && transition.nextIso !== drag.currentIso) {
-      const accepted = controller.setValue(transition.nextIso, { event: event.nativeEvent });
-      if (accepted) {
-        drag.appliedSteps = transition.nextSteps;
-        drag.currentIso = transition.nextIso;
-
-        if (!isControlled) {
-          // Step through adjacent months/days sequentially so WebGL neighbor deltas stay 100% continuous
-          for (const stepIso of transition.stepIsos) {
-            rendererRef.current?.setState(computeAstroState(stepIso));
-          }
-          setLastValidIso(transition.nextIso);
-        }
+    const changed = transition.nextIso !== drag.currentIso;
+    const accepted =
+      !changed ||
+      controller.setValue(transition.nextIso, { reason: "input-change", event: event.nativeEvent });
+    const scene = rendererRef.current;
+    scene?.setDrag(drag.unit, accepted ? transition.fraction : 0, drag.anchorDay);
+    if (accepted && transition.deltaSteps !== 0) {
+      drag.appliedSteps = transition.nextSteps;
+      drag.currentIso = transition.nextIso;
+      if (!isControlled || !changed) {
+        scene?.setDate(drag.currentIso, drag.unit, transition.deltaSteps);
       }
     }
 
-    if (transition.clampedAtBoundary) {
-      // Re-anchor origin at the min/max boundary so reversing drag direction responds immediately
-      drag.originX = event.clientX;
-      drag.initialFraction = drag.appliedSteps;
-    }
-
-    if (drag.unit === "month") {
-      monthFractionRef.current = transition.fraction;
-      rendererRef.current?.setMonthDragState(true, transition.fraction, drag.anchorDay);
-    } else if (drag.unit === "day") {
-      dayFractionRef.current = transition.fraction;
-      rendererRef.current?.setDayDragState(true, transition.fraction);
+    if (transition.clampedAtBoundary || !accepted) {
+      // Discard travel beyond the stop so the next movement can reverse immediately.
+      drag.originX = event.clientX - drag.appliedSteps * drag.stepPx;
     }
   };
 
