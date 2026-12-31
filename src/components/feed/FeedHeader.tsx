@@ -1,8 +1,5 @@
 import type { MouseEvent } from "react";
 
-const linkClass =
-  "pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg";
-
 export interface FeedHeaderProps {
   alias?: string;
   onHomeClick?: () => void;
@@ -27,20 +24,18 @@ export function FeedHeader({ alias, onHomeClick }: FeedHeaderProps) {
             event.preventDefault();
             onHomeClick();
           }}
-          className={linkClass}
+          className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
         >
           ui
         </a>
         {alias && <span className="truncate">{alias}</span>}
       </span>
-      <nav aria-label="Links" className="flex shrink-0 items-center gap-5">
-        <a href="https://ivanen.co" className={linkClass}>
-          ivanen.co
-        </a>
-        <a href="https://x.com/ivanen_co" className={linkClass}>
-          x
-        </a>
-      </nav>
+      <a
+        href="https://ivanen.co"
+        className="pointer-events-auto shrink-0 text-muted no-underline transition-colors hover:text-link-hover focus-visible:text-link-hover focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-fg"
+      >
+        ivanen.co
+      </a>
     </header>
   );
 }
